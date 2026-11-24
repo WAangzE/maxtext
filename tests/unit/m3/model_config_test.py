@@ -20,14 +20,20 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from flax import nnx
+import jax
+import jax.numpy as jnp
+from maxtext.configs import pyconfig
+from maxtext.configs.components import DType
 from maxtext.configs.types import MaxTextConfig
 from maxtext.m3 import models as m3_models
 from maxtext.m3.configs.glm5_3_flash_config import Glm5Config
 from maxtext.m3.configs.training_config import TrainingConfig, TransformConfig, validate_training_config
+from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.models.glm5_3_flash.glm5_config import Glm5ModelConfig
 from maxtext.m3.models.granitemoe.granitemoe_config import GraniteMoeModelConfig
 from maxtext.m3.models.granitemoe.modeling_granitemoe import GraniteMoeConfig
-from maxtext.m3.models.model_config import ModelConfig
+from maxtext.m3.models.model_config import ModelConfig, coerce_dtype
 from maxtext.m3.models.qwen3.qwen3_config import Qwen3Config
 from maxtext.m3.models.qwen3_8_flash_next.qwen3_8_config import Qwen3_8FlashNextConfig
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
@@ -36,11 +42,85 @@ from maxtext.m3.models.registry import (
     get_pyconfig_model_dict,
     normalize_model_name,
 )
+import numpy as np
 from pydantic import ValidationError, computed_field
 import yaml
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 _MODEL_YAML_DIR = _REPO_ROOT / "src" / "maxtext" / "configs" / "models"
+
+
+_MINI_OVERRIDES: dict[str, dict[str, Any]] = {
+    "qwen3-0.6b": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+    },
+    "qwen3-vl-2b": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 16,
+        "mrope_section": (3, 3, 2),
+        "vision_image_size": 32,
+        "vision_hidden_size": 16,
+        "vision_intermediate_size": 64,
+        "vision_num_heads": 4,
+        "vision_depth": 2,
+        "vision_patch_size": 16,
+        "vision_out_hidden_size": 64,
+        "vision_num_position_embeddings": 64,
+        "deepstack_visual_indexes": (1,),
+    },
+    "granite-3.0-1b-a400m": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 32,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_local_experts": 4,
+        "num_experts_per_tok": 2,
+    },
+    "glm5.3-flash": {
+        "vocab_size": 256,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "moe_intermediate_size": 32,
+        "num_hidden_layers": 5,
+        "first_k_dense_replace": 1,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 2,
+        "linear_key_head_dim": 16,
+        "linear_value_head_dim": 16,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 4,
+        "q_lora_rank": 16,
+        "kv_lora_rank": 16,
+        "qk_nope_head_dim": 16,
+        "v_head_dim": 16,
+        "index_n_heads": 2,
+        "index_head_dim": 16,
+        "index_topk": 8,
+        "index_kpool": 2,
+        "n_routed_experts": 4,
+        "num_experts_per_tok": 2,
+        "num_nextn_predict_layers": 0,
+        "kda_implementation": "xla",
+    },
+}
+
+
+def _mini(model_name: str, **overrides: Any) -> ModelConfig:
+  """Returns a tiny version of a registered preset for fast CPU model construction."""
+  return ModelConfig.from_model_name(model_name, **{**_MINI_OVERRIDES[model_name], **overrides})
 
 
 def _with(preset: ModelConfig, **overrides: Any) -> ModelConfig:
@@ -388,6 +468,64 @@ class ModelConfigTest(absltest.TestCase):
       )
     with self.assertRaisesRegex(ValueError, "n_routed_experts"):
       validate_training_config(Qwen3_8FlashNextConfig.qwen3_8_flash_next(), train_cfg, mesh_shape={"expert": 3})
+
+  def test_from_config_reads_pyconfig_through_pyconfig_keys(self):
+    for value, expected in (
+        (DType.BFLOAT16, DType.BFLOAT16),
+        ("float32", DType.FLOAT32),
+        (np.dtype("float32"), DType.FLOAT32),
+        (jnp.dtype("bfloat16"), DType.BFLOAT16),
+        (jnp.float32, DType.FLOAT32),
+        (np.float32, DType.FLOAT32),
+    ):
+      with self.subTest(value=value):
+        self.assertEqual(coerce_dtype(value), expected)
+
+    # A `MaxTextConfig` for a registered model converts back to its preset.
+    common = ["", str(_REPO_ROOT / "src" / "maxtext" / "configs" / "base.yml"), "skip_jax_distributed_system=true"]
+    for model_name, extra in (("qwen3-0.6b", ()), ("qwen3-vl-2b", ("scan_layers=false",)), ("qwen3.8-flash-next", ())):
+      with self.subTest(model=model_name):
+        preset = ModelConfig.from_model_name(model_name)
+        py_cfg = pyconfig.initialize([*common, f"model_name={model_name}", *extra])
+        self.assertEqual(type(preset).from_config(py_cfg), preset)
+
+    # A config of the class (or a subclass) is returned as is.
+    qvl = _mini("qwen3-vl-2b")
+    self.assertIs(Qwen3VLConfig.from_config(qvl), qvl)
+    self.assertIs(Qwen3Config.from_config(qvl), qvl)
+
+  def test_create_model_from_model_config(self):
+    devices = np.array(jax.devices())
+    mesh_full = create_mesh(devices=jax.devices())
+    mesh_4 = jax.sharding.Mesh(devices.reshape((1, devices.size, 1, 1)), ("data", "fsdp", "tensor", "expert"))
+    batch = max(2, devices.size)
+    tokens = jnp.ones((batch, 8), dtype=jnp.int32)
+    positions = jnp.broadcast_to(jnp.arange(8)[None, :], (batch, 8))
+
+    q3_cfg = _mini("qwen3-0.6b", compute_dtype=DType.FLOAT32)
+    q3 = m3_models.create_model(q3_cfg, mesh_full, rngs=nnx.Rngs(0))
+    self.assertEqual(q3.config, q3_cfg)
+    self.assertEqual(q3(tokens, positions).shape, (batch, 8, 256))
+
+    qvl_cfg = _mini("qwen3-vl-2b", compute_dtype=DType.FLOAT32)
+    qvl = m3_models.create_model(qvl_cfg, mesh_4, rngs=nnx.Rngs(0))
+    self.assertEqual(qvl.config, qvl_cfg)
+    imgs = jnp.zeros((1, 3, 2, 32, 32), dtype=jnp.float32)
+    vis_out, deep_feats = qvl.vision_encoder(imgs, video_grid_thw=jnp.array([[1, 2, 2]], dtype=jnp.int32))
+    self.assertEqual(vis_out.shape, (1, 1, 64))
+    self.assertLen(deep_feats, 1)
+
+    gm_cfg = _mini("granite-3.0-1b-a400m", compute_dtype=DType.BFLOAT16, param_dtype=DType.BFLOAT16)
+    gm = m3_models.create_model(gm_cfg, mesh_4, rngs=nnx.Rngs(0))
+    self.assertEqual((gm.config.dtype, gm.config.weight_dtype), ("bfloat16", "bfloat16"))
+    self.assertEqual(gm(tokens, positions).shape, (batch, 8, 256))
+
+    glm = m3_models.create_model(_mini("glm5.3-flash"), mesh_4, rngs=nnx.Rngs(0))
+    self.assertEqual(glm.config.num_hidden_layers, 5)
+
+    # Qwen3.8's MoE executor reads backend settings (`megablox`, ...) that `ModelConfig` does not carry yet.
+    with self.assertRaisesRegex(NotImplementedError, "Qwen3_8FlashNextConfig"):
+      m3_models.create_model(ModelConfig.from_model_name("qwen3.8-flash-next"), mesh_4, rngs=nnx.Rngs(0))
 
 
 if __name__ == "__main__":
