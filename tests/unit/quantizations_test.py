@@ -767,6 +767,19 @@ class QwagDynamicScaleTest(parameterized.TestCase):
       self.skipTest("Needs 4 devices (XLA_FLAGS=--xla_force_host_platform_device_count=4).")
     return Mesh(np.array(jax.devices()[:4]).reshape(2, 2), ("expert", "fsdp"))
 
+  def test_quantize_with_amax_keeps_tiny_channels(self):
+    """Channels with tiny but normal scales keep their values; an all-zero channel quantizes to 0."""
+    w = _qwag_weight(5, (64, 4), std=1.0) * np.array([0.0, 1e-30, 1e-15, 1.0], np.float32)
+    amax = jnp.max(jnp.abs(w), axis=0, keepdims=True)
+    q = quantizations.quantize_with_amax(w, _QWAG_QTYPE, amax)
+    deq = _qwag_as_f32(q.qvalue) * _qwag_as_f32(q.scale)
+    np.testing.assert_array_equal(deq[:, 0], 0)
+    np.testing.assert_array_equal(_qwag_as_f32(q.scale)[:, 0], 1.0)
+    for col in (1, 2, 3):
+      # Normalize by the channel amax first; squaring 1e-30 values underflows in float32.
+      ref, got = w[:, col] / amax[0, col], deq[:, col] / amax[0, col]
+      self.assertLess(np.linalg.norm(got - ref) / np.linalg.norm(ref), 0.1, f"channel {col}")
+
   @parameterized.named_parameters(
       # shard_embed wi: the amax reduces across the gathered dim 1.
       ("3d_wi_per_channel", (4, 64, 32), P("expert", "fsdp", None), 1, "per_channel"),
