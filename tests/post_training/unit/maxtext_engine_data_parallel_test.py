@@ -451,7 +451,6 @@ _SITUATIONS = (
         "testcase_name": "purely_data_parallel",
         "overrides": {},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": True,
         "zero1_declined_for": None,
     },
@@ -459,7 +458,6 @@ _SITUATIONS = (
         "testcase_name": "auto_shard_mode",
         "overrides": {"shard_mode": "auto"},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": "explicit",
     },
@@ -470,7 +468,6 @@ _SITUATIONS = (
         "testcase_name": "auto_axis_mesh_in_explicit_mode",
         "overrides": {},
         "auto_axis_mesh": True,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": "Explicit",
     },
@@ -478,7 +475,6 @@ _SITUATIONS = (
         "testcase_name": "no_data_replicas",
         "overrides": {"ici_data_parallelism": 1, "ici_tensor_parallelism": _REQUIRED_DEVICES},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": _DATA,
     },
@@ -489,7 +485,6 @@ _SITUATIONS = (
         "testcase_name": "fsdp_also_shards_the_batch",
         "overrides": {"ici_data_parallelism": 2, "ici_fsdp_parallelism": 2},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": _CONFIG_REJECTS,
     },
@@ -501,17 +496,8 @@ _SITUATIONS = (
         "testcase_name": "tensor_shards_the_features",
         "overrides": {"ici_data_parallelism": 2, "ici_tensor_parallelism": 2},
         "auto_axis_mesh": False,
-        "no_mesh": False,
         "deferral": False,
         "zero1_declined_for": None,
-    },
-    {
-        "testcase_name": "no_mesh_at_all",
-        "overrides": {},
-        "auto_axis_mesh": False,
-        "no_mesh": True,
-        "deferral": False,
-        "zero1_declined_for": "mesh",
     },
 )
 
@@ -519,20 +505,18 @@ _SITUATIONS = (
 class GateTest(_MULTI_DEVICE_BASE):
   """Both gates must decline widely: a tag or a reshard in the wrong place is a hard error."""
 
-  def _situation(self, overrides, auto_axis_mesh, no_mesh, **extra):
+  def _situation(self, overrides, auto_axis_mesh, **extra):
     """Returns `(config, mesh)` for one row of the table above."""
     cfg, mesh = _rig(**overrides, **extra)
     if auto_axis_mesh:
       mesh = jax.sharding.Mesh(mesh.devices, mesh.axis_names)
-    return cfg, None if no_mesh else mesh
+    return cfg, mesh
 
   @parameterized.named_parameters(*_SITUATIONS)
-  def test_the_deferral_gate(self, overrides, auto_axis_mesh, no_mesh, deferral, zero1_declined_for):
+  def test_the_deferral_gate(self, overrides, auto_axis_mesh, deferral, zero1_declined_for):
     del zero1_declined_for  # read by the companion test below.
-    cfg, mesh = self._situation(overrides, auto_axis_mesh, no_mesh)
-    # `_deferred_all_reduce_shardings` needs somewhere to put the tag; the mesh it is placed
-    # on is irrelevant to the decision, which is why the no-mesh row can still pass one in.
-    shardings = {"w": jax.sharding.NamedSharding(_mesh(), jax.sharding.PartitionSpec())}
+    cfg, mesh = self._situation(overrides, auto_axis_mesh)
+    shardings = {"w": jax.sharding.NamedSharding(mesh, jax.sharding.PartitionSpec())}
 
     reduced, unreduced = maxtext_engine._deferred_all_reduce_shardings(cfg, mesh, shardings)  # pylint: disable=protected-access
 
@@ -543,7 +527,7 @@ class GateTest(_MULTI_DEVICE_BASE):
       self.assertEqual((None, None), (reduced, unreduced))
 
   @parameterized.named_parameters(*_SITUATIONS)
-  def test_the_zero1_gate(self, overrides, auto_axis_mesh, no_mesh, deferral, zero1_declined_for):
+  def test_the_zero1_gate(self, overrides, auto_axis_mesh, deferral, zero1_declined_for):
     del deferral  # read by the companion test above.
     if zero1_declined_for == _CONFIG_REJECTS:
       # Never reaches the gate: `MaxTextConfig` refuses the combination while validating.
@@ -552,7 +536,7 @@ class GateTest(_MULTI_DEVICE_BASE):
       return
 
     # The flag on, so that what is being read is the situation and not the flag.
-    cfg, mesh = self._situation(overrides, auto_axis_mesh, no_mesh, shard_optimizer_over_data=True)
+    cfg, mesh = self._situation(overrides, auto_axis_mesh, shard_optimizer_over_data=True)
 
     declined = maxtext_engine._zero1_active(cfg, mesh)  # pylint: disable=protected-access
 
@@ -1187,45 +1171,6 @@ class GradCastTest(_MULTI_DEVICE_BASE):
     finally:
       on_engine.close()
       off_engine.close()
-
-  def test_pure_state_fallback_keeps_uncast_grad_mask_in_sync_with_compiled_kernels(self):
-    """Verifies `_disable_pure_state` keeps `_uncast_grad_mask` synced with compiled kernels and bf16 sums."""
-    engine, cfg = _gc_engine(cast_grads_after_all_reduce=True)
-    try:
-      self.assertIsNotNone(engine._uncast_grad_mask)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._cast_uncast_grads)  # pylint: disable=protected-access
-      self.assertTrue(any(jax.tree_util.tree_leaves(engine._uncast_grad_mask)))  # pylint: disable=protected-access
-
-      b0, b1 = _batch(cfg, 0), _batch(cfg, 1)
-      initial_bits = _gc_bits(nnx.state(engine.state.model, nnx.Param))
-
-      engine.fwd_bwd(b0)
-      engine.fwd_bwd(b1)
-      expected_grad_bits = _gc_bits(engine._accumulated_grads)  # pylint: disable=protected-access
-      engine.reset_accumulation()
-
-      engine._disable_pure_state("test")  # pylint: disable=protected-access
-      self.assertIsNone(engine._params_pure)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._uncast_grad_mask)  # pylint: disable=protected-access
-      self.assertIsNotNone(engine._cast_uncast_grads)  # pylint: disable=protected-access
-
-      engine.fwd_bwd(b0)
-      engine.fwd_bwd(b1)
-      actual_grads = engine._accumulated_grads  # pylint: disable=protected-access
-      self.assertTrue(
-          all(leaf.dtype == jnp.bfloat16 for leaf in jax.tree_util.tree_leaves(actual_grads)),
-          "Accumulated grads must stay in grad_dtype (bfloat16) after pure-state fallback.",
-      )
-      self._assert_bitwise_equal(_gc_bits(actual_grads), expected_grad_bits, "fallback accumulated grads")
-
-      engine.update()
-      updated_bits = _gc_bits(nnx.state(engine.state.model, nnx.Param))
-      self.assertTrue(
-          any(not np.array_equal(initial_val, updated_bits[k]) for k, initial_val in initial_bits.items()),
-          "update() after pure-state fallback must modify parameters.",
-      )
-    finally:
-      engine.close()
 
 
 _SUITE = (

@@ -65,11 +65,11 @@ from orbax.checkpoint import v1 as ocp
 # same situation. Real buffers are identified by their train step, so this cannot collide.
 EMPTY_METRICS_BUFFER_ID = -1
 
-# Where `nnx.split(TrainStateNNX(...))` puts the model's own state; verified, not assumed,
-# by `_check_pure_state_reusable`.
+# Key under which `nnx.split(TrainStateNNX(...))` stores the model's own state.
 _MODEL_STATE_KEY = "model"
 
-# Where the same split puts the `nnx.Optimizer`, including the optax state Zero-1 shards.
+# Key under which `nnx.split(TrainStateNNX(...))` stores the `nnx.Optimizer`, including optax
+# state sharded by Zero-1.
 _OPTIMIZER_STATE_KEY = "optimizer"
 
 # Memory kinds for `optimizer_memory_host_offload`: the optimizer state stays in pinned host
@@ -80,13 +80,6 @@ _DEVICE_MEMORY_KIND = "device"
 # The kernels an update is made of, in the order a step runs them. `compile_kernels()` is
 # keyed by these, and so is the ahead-of-time entry point in `maxtext_engine_compile`.
 KERNEL_NAMES = ("fwd_bwd", "accumulate", "update")
-
-_PURE_STATE_FALLBACK_WARNING = (
-    "Cannot keep the train state as a pure pytree across steps (%s), so every fwd_bwd and "
-    "update will re-walk the NNX module graph. That is correct but slow -- the two "
-    "`nnx.split` calls cost ~92 ms per step on an unrolled 28-layer qwen3-0.6b, against "
-    "~2 ms for the pure-state equivalent. Logged once per engine instance."
-)
 
 
 def _is_jax_dynamic(value: Any) -> bool:
@@ -181,25 +174,6 @@ _REPLICATED_BATCH_DIM_WARNING = (
     "size 1 and has no alternative -- make the micro-batch a multiple of the axis size."
 )
 
-_UNCOMPARABLE_SIGNATURE_WARNING = (
-    "Could not compare %s between fwd_bwd calls (%s), so the engine cannot tell whether "
-    "the compiled kernel is still valid and will recompile on EVERY fwd_bwd from now on. %s"
-)
-
-_UNCOMPARABLE_STATIC_HINT = (
-    "This happens when a `gen_model_input_fn` returns a fresh object each call that holds "
-    "an array -- a dataclass or SimpleNamespace whose `__eq__` then compares elementwise, "
-    "where `bool()` is ambiguous. (Reusing one instance is fine: comparison short-circuits "
-    "on identity.) Fix by returning arrays as top-level entries of the batch dict, so they "
-    "are traced rather than closed over, or by holding the config object fixed across calls."
-)
-
-_UNCOMPARABLE_STRUCTURE_HINT = (
-    "This is unexpected: the structural half is built from pytree treedefs, shapes and "
-    "dtypes, which compare cleanly. Recompilation stays correct, but the cost is now paid "
-    "every step, so this is worth reporting rather than living with."
-)
-
 
 def _strip_metadata(payload: Any) -> Any:
   """Returns `payload` with any dataclass `metadata` field cleared to `{}`."""
@@ -231,7 +205,7 @@ def _tag_sharding(named_sharding: jax.sharding.NamedSharding, field: str) -> jax
   return named_sharding.update(spec=named_sharding.spec.update(**{field: {_DATA_AXIS}}))
 
 
-def _deferred_all_reduce_shardings(config: Any, mesh: Any, params_shardings: Any) -> tuple[Any, Any]:
+def _deferred_all_reduce_shardings(config: Any, mesh: jax.sharding.Mesh, params_shardings: Any) -> tuple[Any, Any]:
   """Returns `(reduced params, unreduced gradients)` sharding trees, or `(None, None)`.
 
   Tagging the parameters that are differentiated `reduced` over the data axis makes their
@@ -261,7 +235,7 @@ def _deferred_all_reduce_shardings(config: Any, mesh: Any, params_shardings: Any
   if config.shard_mode != common_types.ShardMode.EXPLICIT or bool(getattr(config, "use_m3_model", False)):
     # Stock `flax.nnx.RMSNorm` in m3 rejects `reduced={'data'}` scale operands on pure-DP explicit meshes.
     return None, None
-  if mesh is None or mesh.shape.get(_DATA_AXIS, 1) <= 1:
+  if mesh.shape.get(_DATA_AXIS, 1) <= 1:
     return None, None
   if any(axis_type != jax.sharding.AxisType.Explicit for axis_type in mesh.axis_types):
     return None, None
@@ -280,7 +254,7 @@ def _deferred_all_reduce_shardings(config: Any, mesh: Any, params_shardings: Any
   )
 
 
-def _all_reduced_grad_mask(config: Any, mesh: Any, grad_shardings: Any, params: Any) -> Any:
+def _all_reduced_grad_mask(config: Any, mesh: jax.sharding.Mesh, grad_shardings: Any, params: Any) -> Any:
   """Returns, per parameter, whether `fwd_bwd` returns its gradient uncast, or None to cast every leaf there.
 
   Under `cast_grads_after_all_reduce`, a gradient that `fwd_bwd` sums across devices by an all-reduce
@@ -292,15 +266,15 @@ def _all_reduced_grad_mask(config: Any, mesh: Any, grad_shardings: Any, params: 
   is reduce-scattered; one that leaves `fwd_bwd` unreduced (`_deferred_all_reduce_shardings`) is not
   reduced there at all; and one already in `grad_dtype` has no cast to move.
 
-  None when the key is off, without a mesh, or when no gradient qualifies.
+  None when the key is off or when no gradient qualifies.
 
   Args:
     config: The engine's config.
-    mesh: The engine's mesh, or None.
+    mesh: The engine's mesh.
     grad_shardings: The gradients' shardings as they leave `fwd_bwd`.
     params: The parameters, or their avals; a gradient has its parameter's dtype.
   """
-  if not config.cast_grads_after_all_reduce or mesh is None:
+  if not config.cast_grads_after_all_reduce:
     return None
   token_axes = set()
   for entry in sharding.get_input_data_sharding(config, mesh).spec:
@@ -329,7 +303,7 @@ _ZERO1_DECLINED_WARNING = (
 )
 
 
-def _zero1_active(config: Any, mesh: Any) -> str | None:
+def _zero1_active(config: Any, mesh: jax.sharding.Mesh) -> str | None:
   """Returns why Zero-1 cannot run here, or None when it can.
 
   Zero-1 shards the optimizer's parameter-shaped state over the data axis, so each replica
@@ -346,8 +320,6 @@ def _zero1_active(config: Any, mesh: Any) -> str | None:
     return "it is not enabled"
   if config.shard_mode != common_types.ShardMode.EXPLICIT:
     return "it needs shard_mode=explicit"
-  if mesh is None:
-    return "the engine has no mesh"
   if mesh.shape.get(_DATA_AXIS, 1) <= 1:
     return f"the mesh has no {_DATA_AXIS!r} axis to shard the optimizer over"
   if any(axis_type != jax.sharding.AxisType.Explicit for axis_type in mesh.axis_types):
@@ -487,7 +459,7 @@ def _profiled_step(name: str, control_profile: bool = False) -> Callable[..., An
             step_to_profile,
             current_micro_step_count,
             self.train_step,
-            blocking_object=self._state,
+            blocking_object=self.state,
         )
       with jax.profiler.StepTraceAnnotation(name, step_num=self.train_step):
         result = method(self, *args, **kwargs)
@@ -496,7 +468,7 @@ def _profiled_step(name: str, control_profile: bool = False) -> Callable[..., An
             step_to_profile,
             current_micro_step_count,
             self.train_step,
-            blocking_object=self._state,
+            blocking_object=self.state,
         )
       return result
 
@@ -642,7 +614,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._compiled_fwd_only_signature: Any = None
     self._model_graphdef: Any = None
     self._state_graphdef: Any = None
-    self._signature_compare_warned: bool = False
     self._replicated_batch_warned: bool = False
     self._fwd_only_replicated_batch_warned: bool = False
     # Which parameters `trainable_parameters_mask` freezes, as a function of the parameter tree,
@@ -654,13 +625,14 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     if not training_config.model_name:
       raise ValueError("training_config.model_name must be specified")
     self._model = self._build_model(wrap_with_tunix_adapter, tokenizer_pad_id)
+    if self._mesh is None:
+      raise ValueError("Model builder must provide or derive a device mesh.")
     self._state: Any = None
     # Pure-pytree mirror of the model and train state, carried across steps so the step path
     # never re-walks the module graph. `None` means "not cached".
     self._params_pure: Any = None
     self._rest_pure: Any = None
     self._state_pure: Any = None
-    self._pure_state_warned: bool = False
     self._accumulated_grads: Any = None
     # Summed loss denominators behind `_accumulated_grads`, which are unreduced: this is the
     # divisor `update()` applies once.
@@ -820,6 +792,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   @model.setter
   def model(self, new_model: Any) -> None:
     """Sets the NNX model instance."""
+    if not isinstance(new_model, nnx.Module):
+      raise TypeError(f"MaxTextTrainingEngine.model must be an nnx.Module, got {type(new_model).__name__}")
     self._model = new_model
     self._state = None
     self._reset_compiled_state(reset_model=True)
@@ -832,6 +806,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
   @optimizer.setter
   def optimizer(self, new_optimizer: Any) -> None:
     """Sets the NNX optimizer instance."""
+    if not isinstance(new_optimizer, nnx.Optimizer):
+      raise TypeError(f"MaxTextTrainingEngine.optimizer must be an nnx.Optimizer, got {type(new_optimizer).__name__}")
     self._optimizer = new_optimizer
     self._state = None
     self._reset_compiled_state(reset_model=False)
@@ -847,18 +823,27 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._train_step = step
 
   @property
-  def state(self) -> Any:
-    """Returns the current train state, initializing it if necessary."""
-    if self._state is None and self._model is not None and self._optimizer is not None:
+  def state(self) -> train_state_nnx.TrainStateNNX:
+    """Returns the current `TrainStateNNX`, creating it on first access."""
+    if self._state is None:
       self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
     return self._state
 
   @state.setter
   def state(self, new_state: Any) -> None:
-    """Sets the current train state."""
+    """Sets the current `TrainStateNNX`."""
+    if (
+        not isinstance(new_state, train_state_nnx.TrainStateNNX)
+        or not isinstance(new_state.model, nnx.Module)
+        or not isinstance(new_state.optimizer, nnx.Optimizer)
+    ):
+      raise TypeError(
+          "MaxTextTrainingEngine.state must be a TrainStateNNX wrapping an nnx.Module and nnx.Optimizer, "
+          f"got {type(new_state).__name__}"
+      )
     self._state = new_state
-    self._model = getattr(new_state, _MODEL_STATE_KEY, None) if new_state is not None else None
-    self._optimizer = getattr(new_state, _OPTIMIZER_STATE_KEY, None) if new_state is not None else None
+    self._model = new_state.model
+    self._optimizer = new_state.optimizer
     self._reset_compiled_state(reset_model=True)
 
   @property
@@ -965,10 +950,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     lazy and the rules must be live when tracing happens. Note a batch that data x fsdp
     cannot divide gives NaN gradients once the constraints are real.
     """
-    if self._mesh is None:
-      with logical_axis_rules(self._config.logical_axis_rules):
-        yield
-      return
     with jax.set_mesh(self._mesh), logical_axis_rules(self._config.logical_axis_rules):
       yield
 
@@ -981,17 +962,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._params_pure = None
     self._rest_pure = None
     self._state_pure = None
-
-  def _disable_pure_state(self, reason: str) -> None:
-    """Falls back to re-splitting the module graph on every step, saying so once."""
-    self._invalidate_pure_state()
-    self._freeze_mask = None
-    # Keep _uncast_grad_mask and _cast_uncast_grads intact: they are part of the
-    # compiled _fwd_bwd/_accumulate/_update kernel ABI, which remains active across
-    # pure-state fallback.
-    if not self._pure_state_warned:
-      self._pure_state_warned = True
-      logging.warning(_PURE_STATE_FALLBACK_WARNING, reason)
 
   @staticmethod
   def _with_model_state(state_pure: Any, model_pure: Any) -> Any:
@@ -1011,56 +981,23 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     return nnx.State({**state_pure.raw_mapping, _OPTIMIZER_STATE_KEY: optimizer_pure.raw_mapping})
 
-  def _check_pure_state_reusable(self, state_pure: Any, params_pure: Any, rest_pure: Any) -> str | None:
-    """Returns why the pure state cannot be carried across steps, or None if it can.
-
-    The step path rebuilds the kernel's `state_pure` by dropping the model's state back into
-    `state_pure["model"]`, which only reproduces `nnx.split` if NNX put it there exactly
-    once. `TrainStateNNX` does, but `engine.state` is a public setter that accepts anything,
-    so this runs the real reconstruction and compares treedefs -- once per compile, against
-    a `jax.jit` in_shardings mismatch that is hard to read back to its cause.
-
-    Returns:
-      `None` when the fast path is safe, else a short phrase naming what did not line up.
-    """
-    if not isinstance(state_pure, nnx.State) or _MODEL_STATE_KEY not in state_pure:
-      return f"the train state's pure form has no {_MODEL_STATE_KEY!r} entry"
-    if not hasattr(state_pure, "raw_mapping"):
-      return "this version of flax.nnx.State does not expose raw_mapping"
-    rebuilt = self._with_model_state(state_pure, nnx.merge_state(params_pure, rest_pure))
-    if jax.tree.structure(rebuilt) != jax.tree.structure(state_pure):
-      return f"state[{_MODEL_STATE_KEY!r}] is not the model's own state"
-    return None
-
-  def _active_model(self) -> Any:
-    """Returns the model bound to `self._state` when present, else `self._model`."""
-    return getattr(self._state, _MODEL_STATE_KEY, self._model) if self._state is not None else self._model
-
   def _refresh_pure_state(self) -> None:
     """Re-reads the model and train state as pure `nnx.State`, and caches both.
 
-    Once per compile rather than once per step, which is the point: the two `nnx.split`
-    calls the step path used to make walked 1756 graph nodes for 92 ms of a 283 ms step on
-    an unrolled qwen3-0.6b, against 0.84 ms for `nnx.split_state` over the flat state.
-    Publication is unchanged -- `fwd_bwd` and `update` still `nnx.update` the live objects
-    where they always did, so `self.model` and `self.state` are never stale.
+    Splits once per compile instead of walking the NNX module graph on every step; `fwd_bwd`
+    and `update` still `nnx.update` the live objects so `self.model` and `self.state` stay
+    current.
     """
-    if self._state is None:
-      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = self._active_model()
-    self._state_graphdef, state_pure = nnx.split(self._state)
-    self._model_graphdef, params_pure, rest_pure = nnx.split(model, nnx.Param, ...)
-
-    reason = self._check_pure_state_reusable(state_pure, params_pure, rest_pure)
-    if reason is not None:
-      self._disable_pure_state(reason)
-      return
-    self._params_pure, self._rest_pure, self._state_pure = params_pure, rest_pure, state_pure
+    state = self.state
+    nnx.pop(state.model, nnx.Intermediate)
+    self._state_graphdef, self._state_pure = nnx.split(state)
+    self._model_graphdef, self._params_pure, self._rest_pure = nnx.split(state.model, nnx.Param, ...)
 
   def _read_model_pure(self, model: Any) -> tuple[Any, Any]:
     """Returns the model's `(params, rest)` pure state, from the cache when it is live."""
     if self._params_pure is not None:
       return self._params_pure, self._rest_pure
+    nnx.pop(model, nnx.Intermediate)
     self._model_graphdef, params, rest = nnx.split(model, nnx.Param, ...)
     return params, rest
 
@@ -1068,50 +1005,30 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """Returns the train state's pure form, from the cache when it is live."""
     if self._state_pure is not None:
       return self._state_pure
-    self._state_graphdef, state_pure = nnx.split(self._state)
+    state = self.state
+    nnx.pop(state.model, nnx.Intermediate)
+    self._state_graphdef, state_pure = nnx.split(state)
     return state_pure
 
   def _publish_model_rest(self, new_rest: Any) -> None:
     """Folds a fwd/bwd's updated non-parameter state into the cached train state.
 
-    Required, not an optimization: without it `update()` would see the *previous*
-    micro-batch's RNG counters and batch statistics. The structure is checked because
-    anything the forward pass `sow`s (`record_max_logits`, `distill_beta`, MTP) widens
-    `new_rest`, which would disagree with the shardings the kernel was compiled against.
+    Required so `update()` sees the current micro-batch's RNG counters and batch statistics.
     """
     if self._params_pure is None:
-      return
-    if jax.tree.structure(new_rest) != jax.tree.structure(self._rest_pure):
-      self._disable_pure_state("fwd_bwd returned a wider non-parameter state than the model was split into")
       return
     self._rest_pure = new_rest
     self._state_pure = self._with_model_state(self._state_pure, nnx.merge_state(self._params_pure, new_rest))
 
   def _publish_state(self, new_state_pure: Any) -> None:
-    """Adopts the update kernel's output as the cached state, re-deriving `(params, rest)`.
-
-    The re-derivation reads `.type` off leaves that survive `jax.jit` in the treedef; the
-    treedef comparison costs ~1 ms and turns a future NNX flattening change into a fallback
-    plus a warning rather than a pytree error inside a traced kernel. Correctness does not
-    hinge on it: `update()` has already written the state into the live NNX objects.
-    """
+    """Adopts the update kernel's output as the cached state, re-deriving `(params, rest)`."""
     if self._params_pure is None:
       return
-    if not isinstance(new_state_pure, nnx.State) or _MODEL_STATE_KEY not in new_state_pure:
-      self._disable_pure_state("the update kernel returned a state with no model entry")
-      return
-    params_pure, rest_pure = nnx.split_state(new_state_pure[_MODEL_STATE_KEY], nnx.Param, ...)
-    if jax.tree.structure(params_pure) != jax.tree.structure(self._params_pure):
-      self._disable_pure_state("the update kernel's output does not partition into the same parameters")
-      return
-    self._params_pure, self._rest_pure, self._state_pure = params_pure, rest_pure, new_state_pure
+    self._params_pure, self._rest_pure = nnx.split_state(new_state_pure[_MODEL_STATE_KEY], nnx.Param, ...)
+    self._state_pure = new_state_pure
 
   def _note_zero1_declined(self, reason: str) -> None:
-    """Says once that Zero-1 was asked for and not done, which used to happen in silence.
-
-    Nothing here is wrong when Zero-1 declines -- the run is correct, just without the
-    saving -- so this is a warning rather than an error, and once rather than per compile.
-    """
+    """Logs once per engine instance when Zero-1 is enabled in config but declined."""
     if self._config.shard_optimizer_over_data and not self._zero1_warned:
       self._zero1_warned = True
       logging.warning(_ZERO1_DECLINED_WARNING, reason)
@@ -1140,7 +1057,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _optimizer_offload_enabled(self) -> bool:
     """Returns whether the optimizer state is kept in pinned host memory between updates."""
-    return bool(self._config.optimizer_memory_host_offload) and self._mesh is not None
+    return bool(self._config.optimizer_memory_host_offload)
 
   def _settle_state(self, *, shard_zero1: bool = True) -> None:
     """Places every train-state leaf onto its target mesh, Zero-1, and host-offload sharding in one pass.
@@ -1153,10 +1070,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     or pre-compile paths, since only compiled `_update_kernel` supports Zero-1 sharded moments.
     Idempotent: leaves already on their target sharding are left alone.
     """
-    if self._state is None:
-      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    if self._mesh is None:
-      return
     state_pure = self._read_state_pure()
     zero1 = shard_zero1 and _zero1_active(self._config, self._mesh) is None
     offload = self._optimizer_offload_enabled()
@@ -1176,20 +1089,17 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       moved = True
       return self._place_leaf(leaf, target)
 
-    if isinstance(state_pure, nnx.State) and _OPTIMIZER_STATE_KEY in state_pure:
-      placed = nnx.State(
-          {
-              key: jax.tree.map(functools.partial(place, is_optimizer=key == _OPTIMIZER_STATE_KEY), subtree)
-              for key, subtree in state_pure.raw_mapping.items()
-          }
-      )
-    else:
-      placed = jax.tree.map(functools.partial(place, is_optimizer=False), state_pure)
+    placed = nnx.State(
+        {
+            key: jax.tree.map(functools.partial(place, is_optimizer=key == _OPTIMIZER_STATE_KEY), subtree)
+            for key, subtree in state_pure.raw_mapping.items()
+        }
+    )
 
     if not moved:
       return
     with self._sharding_ctx():
-      nnx.update(self._state, placed)
+      nnx.update(self.state, placed)
     self._invalidate_pure_state()
 
   def _with_optimizer_on_device(self, state_pure: Any) -> Any:
@@ -1237,8 +1147,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
     `tree` is a PyTree whose leaves match the parameters in path, shape and count; it can
     be the parameters or a gradient tree shaped like them. Cached in `_freeze_mask` once
-    compilation is requested, and cleared when the model or state is replaced or pure-state
-    caching is disabled.
+    compilation is requested, and cleared when the model or state is replaced.
     """
     if self._freeze_mask is not None:
       return self._freeze_mask
@@ -1298,6 +1207,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       else:
         # No adapter set: the loss is a MaxText one, called MaxText's way.
         out = loss_callable(mdl, self._config, b, None, None, is_train=True)
+      # Strip ephemeral `sow` intermediates so custom losses never widen `new_r` relative to `rest`.
+      nnx.pop(mdl, nnx.Intermediate)
       _, _, new_r = nnx.split(mdl, nnx.Param, ...)
 
       loss_out = _normalize_loss_output(out, self._has_aux)
@@ -1384,80 +1295,76 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
       handle on this update; see the `add_computation` call in `update()`. `is_skipped` is None
       when no skip rule is on.
     """
-    grad_norm = None
     is_skipped_val = (
         jnp.array(0.0, dtype=jnp.float32) if self._config.skip_step_on_nan or self._config.skip_step_on_spikes else None
     )
-    if state_pure is not None:
-      if optimizer_device_shardings is not None:
-        # Move offloaded optimizer state from pinned host memory onto device before the update so
-        # optimizer arithmetic runs on device arrays; `out_shardings` returns the new state to host.
-        state_pure = self._with_optimizer_state(
-            state_pure,
-            jax.device_put(state_pure[_OPTIMIZER_STATE_KEY], optimizer_device_shardings),
-        )
-      # Where the gradients have to land before the optimizer can use them. Under Zero-1
-      # that is the sharded layout the moments live on; otherwise the plain parameter one.
-      grad_target = self._zero1_params_shardings
-      if grad_target is None:
-        grad_target = self._plain_grad_shardings
-      if grad_target is not None:
-        # Resharding away from `unreduced` -- a per-replica partial sum over this step's
-        # micro-batches -- emits the single cross-replica reduction before division,
-        # norm, clipping, and the optimizer run. When deferral is off and Zero-1 is on,
-        # this slices onto the optimizer's layout locally.
-        accumulated_grads = jax.tree.map(jax.sharding.reshard, accumulated_grads, grad_target)
-      if self._zero1_params_shardings is not None:
-        # Meet the gradients and the moments on the sharded layout. Free -- slicing a
-        # replicated array is local -- and it is what makes the optimizer's arithmetic,
-        # and the memory traffic under it, run on 1/N of every parameter.
-        state_pure = self._reshard_model_params(state_pure, self._zero1_params_shardings)
-      # A zero total denominator means every micro-batch was empty; yield zeros rather than a NaN.
-      has_weights = accumulated_denominator > 0
-      safe_denominator = jnp.where(has_weights, accumulated_denominator, 1.0)
+    if optimizer_device_shardings is not None:
+      # Move offloaded optimizer state from pinned host memory onto device before the update so
+      # optimizer arithmetic runs on device arrays; `out_shardings` returns the new state to host.
+      state_pure = self._with_optimizer_state(
+          state_pure,
+          jax.device_put(state_pure[_OPTIMIZER_STATE_KEY], optimizer_device_shardings),
+      )
+    # Where the gradients have to land before the optimizer can use them. Under Zero-1
+    # that is the sharded layout the moments live on; otherwise the plain parameter one.
+    grad_target = self._zero1_params_shardings
+    if grad_target is None:
+      grad_target = self._plain_grad_shardings
+    if grad_target is not None:
+      # Resharding away from `unreduced` -- a per-replica partial sum over this step's
+      # micro-batches -- emits the single cross-replica reduction before division,
+      # norm, clipping, and the optimizer run. When deferral is off and Zero-1 is on,
+      # this slices onto the optimizer's layout locally.
+      accumulated_grads = jax.tree.map(jax.sharding.reshard, accumulated_grads, grad_target)
+    if self._zero1_params_shardings is not None:
+      # Meet the gradients and the moments on the sharded layout. Free -- slicing a
+      # replicated array is local -- and it is what makes the optimizer's arithmetic,
+      # and the memory traffic under it, run on 1/N of every parameter.
+      state_pure = self._reshard_model_params(state_pure, self._zero1_params_shardings)
+    # A zero total denominator means every micro-batch was empty; yield zeros rather than a NaN.
+    has_weights = accumulated_denominator > 0
+    safe_denominator = jnp.where(has_weights, accumulated_denominator, 1.0)
 
-      def normalize(g):
-        # Divide in at least float32, then cast back: bf16 holds integers exactly only up to 256,
-        # so a bf16 denominator would round the token count. Elementwise, so under `jax.jit` the
-        # casts fuse and no float32 copy of the tree is kept.
-        wide = jnp.promote_types(g.dtype, jnp.float32)
-        return jnp.where(has_weights, (g.astype(wide) / safe_denominator).astype(g.dtype), jnp.zeros_like(g))
+    def normalize(g):
+      # Divide in at least float32, then cast back: bf16 holds integers exactly only up to 256,
+      # so a bf16 denominator would round the token count. Elementwise, so under `jax.jit` the
+      # casts fuse and no float32 copy of the tree is kept.
+      wide = jnp.promote_types(g.dtype, jnp.float32)
+      return jnp.where(has_weights, (g.astype(wide) / safe_denominator).astype(g.dtype), jnp.zeros_like(g))
 
-      grads = jax.tree.map(normalize, accumulated_grads)
-      # Compute global grad_norm in float32 before clipping so a sum of squares over bf16
-      # does not overflow. Frozen parameters already have exact zero gradients from
-      # `_stop_frozen_gradients` in `_fwd_bwd_kernel`, so they do not contribute to `grad_norm`.
-      grad_norm = max_utils.l2norm_pytree(jax.tree.map(lambda g: g.astype(jnp.float32), grads))
-      if self._config.skip_step_on_nan:
-        should_skip = jnp.logical_not(jnp.isfinite(grad_norm))
-        # Zeroed, so a non-finite gradient cannot reach the optimizer's arithmetic either.
-        grads = jax.tree.map(lambda g: jnp.where(should_skip, jnp.zeros_like(g), g), grads)
+    grads = jax.tree.map(normalize, accumulated_grads)
+    # Compute global grad_norm in float32 before clipping so a sum of squares over bf16
+    # does not overflow. Frozen parameters already have exact zero gradients from
+    # `_stop_frozen_gradients` in `_fwd_bwd_kernel`, so they do not contribute to `grad_norm`.
+    grad_norm = max_utils.l2norm_pytree(jax.tree.map(lambda g: g.astype(jnp.float32), grads))
+    if self._config.skip_step_on_nan:
+      should_skip = jnp.logical_not(jnp.isfinite(grad_norm))
+      # Zeroed, so a non-finite gradient cannot reach the optimizer's arithmetic either.
+      grads = jax.tree.map(lambda g: jnp.where(should_skip, jnp.zeros_like(g), g), grads)
 
-      if self._config.gradient_clipping_threshold > 0:
-        grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
-      local_state = nnx.merge(self._state_graphdef, state_pure, copy=True)
-      if isinstance(local_state, train_state_nnx.TrainStateNNX):
-        sr_seed = self._config.init_weights_seed if self._config.param_update_stochastic_rounding else None
-        if self._config.skip_step_on_spikes:
-          local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
-        else:
-          local_state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
-      _, new_state_pure = nnx.split(local_state)
-      if self._config.skip_step_on_spikes and _OPTIMIZER_STATE_KEY in new_state_pure:
-        opt_state = nnx.to_pure_dict(new_state_pure[_OPTIMIZER_STATE_KEY])["opt_state"]
-        if isinstance(opt_state, dict) and "is_skipped" in opt_state:
-          is_skipped_val = opt_state["is_skipped"].astype(jnp.float32)
-      if self._config.skip_step_on_nan:
-        new_state_pure = jax.tree.map(lambda new, old: jnp.where(should_skip, old, new), new_state_pure, state_pure)
-        is_skipped_val = jnp.where(should_skip, 1.0, is_skipped_val)
+    if self._config.gradient_clipping_threshold > 0:
+      grads = maxtext_utils.apply_gradient_clipping(grads, None, self._config.gradient_clipping_threshold)
+    local_state = nnx.merge(self._state_graphdef, state_pure, copy=True)
+    sr_seed = self._config.init_weights_seed if self._config.param_update_stochastic_rounding else None
+    if self._config.skip_step_on_spikes:
+      local_state.apply_gradients(grads, loss=mean_loss, grad_norm=grad_norm, stochastic_rounding_seed=sr_seed)
+    else:
+      local_state.apply_gradients(grads, stochastic_rounding_seed=sr_seed)
+    _, new_state_pure = nnx.split(local_state)
+    if self._config.skip_step_on_spikes and _OPTIMIZER_STATE_KEY in new_state_pure:
+      opt_state = nnx.to_pure_dict(new_state_pure[_OPTIMIZER_STATE_KEY])["opt_state"]
+      if isinstance(opt_state, dict) and "is_skipped" in opt_state:
+        is_skipped_val = opt_state["is_skipped"].astype(jnp.float32)
+    if self._config.skip_step_on_nan:
+      new_state_pure = jax.tree.map(lambda new, old: jnp.where(should_skip, old, new), new_state_pure, state_pure)
+      is_skipped_val = jnp.where(should_skip, 1.0, is_skipped_val)
 
-      if self._zero1_params_shardings is not None:
-        # The one all-gather Zero-1 costs: each replica updated its own slice of every
-        # parameter, and the forward pass needs all of them. The moments stay behind,
-        # sharded, which is the whole point.
-        new_state_pure = self._reshard_model_params(new_state_pure, self._gathered_params_shardings)
-      return new_state_pure, grad_norm, is_skipped_val
-    return state_pure, grad_norm, is_skipped_val
+    if self._zero1_params_shardings is not None:
+      # The one all-gather Zero-1 costs: each replica updated its own slice of every
+      # parameter, and the forward pass needs all of them. The moments stay behind,
+      # sharded, which is the whole point.
+      new_state_pure = self._reshard_model_params(new_state_pure, self._gathered_params_shardings)
+    return new_state_pure, grad_norm, is_skipped_val
 
   def _eval_kernel(self, params, rest, batch):
     """Executes a single forward pass, returning the loss and its aux metrics.
@@ -1479,46 +1386,22 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     loss_out = _normalize_loss_output(out, self._has_aux)
     return loss_out.primary_loss, loss_out.aux_metrics
 
-  def _warn_uncomparable(self, what: str, hint: str, exc: Exception) -> None:
-    """Warns once per instance that a signature half could not be compared.
-
-    Once per instance rather than `logging.log_first_n`, which is keyed per call site and
-    process-wide: a second engine would never warn, and the warning would become
-    execution-order dependent in tests.
-    """
-    if self._signature_compare_warned:
-      return
-    self._signature_compare_warned = True
-    logging.warning(_UNCOMPARABLE_SIGNATURE_WARNING, what, exc, hint)
-
   def _needs_recompile(self, signature: Any, previous: Any) -> bool:
-    """Returns whether the compiled kernel is stale for `signature`.
-
-    An unanswerable comparison counts as stale. That is the right direction for
-    correctness -- reusing a kernel whose closed-over static arguments changed is a silently wrong
-    answer -- but it is not free: if the comparison always raises, this recompiles on
-    every call, forever. XLA's cache can mask that as nothing worse than a mysteriously
-    slow run, so the exception path says so out loud, once.
-
-    The two halves are compared separately so that report names the right culprit.
-    Comparing the signature as a whole would route a badly-behaved treedef or shape entry
-    into a message blaming the caller's static loss arguments.
-    """
+    """Returns whether the compiled kernel is stale for `signature`."""
     if previous is None:
       return True
-
-    try:
-      if bool(previous[:2] != signature[:2]):
-        return True
-    except Exception as exc:  # pylint: disable=broad-except
-      self._warn_uncomparable("batch structure", _UNCOMPARABLE_STRUCTURE_HINT, exc)
+    if previous[:2] != signature[:2]:
       return True
 
     try:
       return bool(previous[2] != signature[2])
-    except Exception as exc:  # pylint: disable=broad-except
-      self._warn_uncomparable("static loss arguments", _UNCOMPARABLE_STATIC_HINT, exc)
-      return True
+    except (TypeError, ValueError) as exc:
+      raise TypeError(
+          "Static loss arguments could not be compared for equality "
+          "(for example, a fresh container holding a JAX/NumPy array was returned as a static "
+          "argument). Pass arrays as top-level batch entries so they are traced, or reuse the "
+          "same config instance across steps."
+      ) from exc
 
   def _prepare_batch(self, payload: Any) -> Any:
     """Maps a payload to the inputs the loss function is called with."""
@@ -1638,8 +1521,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _place_batch_inputs(self, inputs: Any) -> Any:
     """Commits a batch's array leaves to the shardings `_compile_for_batch` would use."""
-    if self._mesh is None:
-      return inputs
     data_spec = self._input_data_spec()
 
     def place(leaf: Any) -> Any:
@@ -1684,7 +1565,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._settle_state()
     self._refresh_pure_state()
     state_pure = self._read_state_pure()
-    params_pure, rest_pure = self._read_model_pure(self._active_model())
+    params_pure, rest_pure = self._read_model_pure(self._live_model())
     self._freeze_mask_for(params_pure)
 
     def fwd_bwd(params, rest, dynamic):
@@ -1700,85 +1581,67 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
           state_pure, accumulated_grads, accumulated_denominator, mean_loss, self._optimizer_device_shardings
       )
 
-    if self._mesh is not None:
-      replicated = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
-      state_mesh_shardings = jax.tree.map(self._mesh_sharding, state_pure)
-      params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
-      rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
-      batch_shardings = self._batch_data_shardings(dynamic_batch)
-      # When the data-parallel all-reduce can be deferred, the gradients live on their own
-      # shardings -- `params_shardings` plus an `unreduced` tag -- everywhere they cross a
-      # jit boundary: out of `fwd_bwd`, into and out of `accumulate`, and into the update.
-      # `params_shardings` stays untagged, so the weights themselves are unaffected;
-      # `_fwd_bwd_kernel` applies the matching `reduced` tag inside.
-      self._reduced_params_shardings, self._unreduced_grad_shardings = _deferred_all_reduce_shardings(
-          self._config, self._mesh, params_shardings
-      )
-      # Zero-1 lives entirely inside `_update_kernel`, so it changes no kernel signature:
-      # the parameters cross every jit boundary replicated exactly as before, and only the
-      # optimizer state -- already moved above -- is stored sharded.
-      self._zero1_params_shardings = self._zero1_shardings_for(params_pure, params_shardings)
-      self._gathered_params_shardings = params_shardings if self._zero1_params_shardings is not None else None
-      grad_shardings = self._unreduced_grad_shardings
-      if grad_shardings is None:
-        grad_shardings = params_shardings
-        self._plain_grad_shardings = None
-      else:
-        self._plain_grad_shardings = params_shardings
-      self._uncast_grad_mask = _all_reduced_grad_mask(self._config, self._mesh, grad_shardings, params_pure)
-      self._cast_uncast_grads = None
-      if self._uncast_grad_mask is not None:
-        # JIT-compile dtype conversion only for uncast leaves so already-cast leaves are not
-        # copied across a jit boundary.
-        uncast_shardings = [
-            leaf_sharding
-            for leaf_sharding, uncast in zip(jax.tree.leaves(grad_shardings), jax.tree.leaves(self._uncast_grad_mask))
-            if uncast
-        ]
-        self._cast_uncast_grads = jax.jit(
-            lambda leaves: [self._to_grad_dtype(g) for g in leaves],
-            in_shardings=(uncast_shardings,),
-            out_shardings=uncast_shardings,
-        )
-      fwd_bwd_in_shardings = (params_shardings, rest_shardings, batch_shardings)
-      fwd_bwd_out_shardings = (None, None, rest_shardings, grad_shardings, replicated)
-      # The running sums, then the micro-batch's gradients and denominator, laid out alike.
-      accumulate_out_shardings = (grad_shardings, replicated)
-      accumulate_in_shardings = accumulate_out_shardings * 2
-      update_in_shardings = (state_mesh_shardings, grad_shardings, replicated, None)
-      update_out_shardings = (state_mesh_shardings, None, None)
-      # Under offload the optimizer's shardings above are `pinned_host`; `_update_kernel` moves the
-      # state onto the same shardings in device memory, and `update_out_shardings` returns the new
-      # state to the host inside the same executable.
-      self._optimizer_device_shardings = None
-      if self._optimizer_offload_enabled() and _OPTIMIZER_STATE_KEY in state_mesh_shardings:
-        self._optimizer_device_shardings = jax.tree.map(
-            lambda s: s.with_memory_kind(_DEVICE_MEMORY_KIND),
-            state_mesh_shardings[_OPTIMIZER_STATE_KEY],
-        )
-      # A live accumulator predates this compile -- a recompile can flip the deferral on or
-      # off -- so it may not be on the shardings the kernels were just built for. `jax.jit`
-      # matches `in_shardings` exactly and would reject it.
-      if self._accumulated_grads is not None:
-        with self._sharding_ctx():
-          self._accumulated_grads = jax.tree.map(_conform_accumulator, self._accumulated_grads, grad_shardings)
-    else:
-      fwd_bwd_in_shardings = None
-      fwd_bwd_out_shardings = None
-      accumulate_in_shardings = None
-      accumulate_out_shardings = None
-      update_in_shardings = None
-      update_out_shardings = None
-      self._reduced_params_shardings = None
-      self._unreduced_grad_shardings = None
+    replicated = jax.sharding.NamedSharding(self._mesh, jax.sharding.PartitionSpec())
+    state_mesh_shardings = jax.tree.map(self._mesh_sharding, state_pure)
+    params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
+    rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
+    batch_shardings = self._batch_data_shardings(dynamic_batch)
+    # When the data-parallel all-reduce can be deferred, the gradients live on their own
+    # shardings -- `params_shardings` plus an `unreduced` tag -- everywhere they cross a
+    # jit boundary: out of `fwd_bwd`, into and out of `accumulate`, and into the update.
+    # `params_shardings` stays untagged, so the weights themselves are unaffected;
+    # `_fwd_bwd_kernel` applies the matching `reduced` tag inside.
+    self._reduced_params_shardings, self._unreduced_grad_shardings = _deferred_all_reduce_shardings(
+        self._config, self._mesh, params_shardings
+    )
+    # Zero-1 lives entirely inside `_update_kernel`, so it changes no kernel signature:
+    # the parameters cross every jit boundary replicated exactly as before, and only the
+    # optimizer state -- already moved above -- is stored sharded.
+    self._zero1_params_shardings = self._zero1_shardings_for(params_pure, params_shardings)
+    self._gathered_params_shardings = params_shardings if self._zero1_params_shardings is not None else None
+    grad_shardings = self._unreduced_grad_shardings
+    if grad_shardings is None:
+      grad_shardings = params_shardings
       self._plain_grad_shardings = None
-      self._uncast_grad_mask = None
-      self._cast_uncast_grads = None
-      # `_zero1_shardings_for` is not reached on this branch, so the request is declined here.
-      self._note_zero1_declined(_zero1_active(self._config, self._mesh))
-      self._zero1_params_shardings = None
-      self._gathered_params_shardings = None
-      self._optimizer_device_shardings = None
+    else:
+      self._plain_grad_shardings = params_shardings
+    self._uncast_grad_mask = _all_reduced_grad_mask(self._config, self._mesh, grad_shardings, params_pure)
+    self._cast_uncast_grads = None
+    if self._uncast_grad_mask is not None:
+      # JIT-compile dtype conversion only for uncast leaves so already-cast leaves are not
+      # copied across a jit boundary.
+      uncast_shardings = [
+          leaf_sharding
+          for leaf_sharding, uncast in zip(jax.tree.leaves(grad_shardings), jax.tree.leaves(self._uncast_grad_mask))
+          if uncast
+      ]
+      self._cast_uncast_grads = jax.jit(
+          lambda leaves: [self._to_grad_dtype(g) for g in leaves],
+          in_shardings=(uncast_shardings,),
+          out_shardings=uncast_shardings,
+      )
+    fwd_bwd_in_shardings = (params_shardings, rest_shardings, batch_shardings)
+    fwd_bwd_out_shardings = (None, None, rest_shardings, grad_shardings, replicated)
+    # The running sums, then the micro-batch's gradients and denominator, laid out alike.
+    accumulate_out_shardings = (grad_shardings, replicated)
+    accumulate_in_shardings = accumulate_out_shardings * 2
+    update_in_shardings = (state_mesh_shardings, grad_shardings, replicated, None)
+    update_out_shardings = (state_mesh_shardings, None, None)
+    # Under offload the optimizer's shardings above are `pinned_host`; `_update_kernel` moves the
+    # state onto the same shardings in device memory, and `update_out_shardings` returns the new
+    # state to the host inside the same executable.
+    self._optimizer_device_shardings = None
+    if self._optimizer_offload_enabled():
+      self._optimizer_device_shardings = jax.tree.map(
+          lambda s: s.with_memory_kind(_DEVICE_MEMORY_KIND),
+          state_mesh_shardings[_OPTIMIZER_STATE_KEY],
+      )
+    # A live accumulator predates this compile -- a recompile can flip the deferral on or
+    # off -- so it may not be on the shardings the kernels were just built for. `jax.jit`
+    # matches `in_shardings` exactly and would reject it.
+    if self._accumulated_grads is not None:
+      with self._sharding_ctx():
+        self._accumulated_grads = jax.tree.map(_conform_accumulator, self._accumulated_grads, grad_shardings)
 
     # 1. JIT Compile Micro FWD/BWD Pass, and the add that accumulates it.
     #
@@ -1825,20 +1688,16 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _compile_eval_for_batch(self, dynamic_batch: Any, static_batch: dict[str, Any]) -> None:
     """JIT-compiles the forward-only eval kernel for one batch structure."""
-    self._model_graphdef, params_pure, rest_pure = nnx.split(self._model, nnx.Param, ...)
+    params_pure, rest_pure = self._read_model_pure(self._live_model())
 
     def kernel(params, rest, dynamic):
       batch = {**dynamic, **static_batch} if isinstance(dynamic, dict) else dynamic
       return self._eval_kernel(params, rest, batch)
 
-    if self._mesh is not None:
-      params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
-      rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
-      eval_in_shardings = (params_shardings, rest_shardings, self._batch_data_shardings(dynamic_batch))
-      eval_out_shardings = (None, None)
-    else:
-      eval_in_shardings = None
-      eval_out_shardings = None
+    params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
+    rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
+    eval_in_shardings = (params_shardings, rest_shardings, self._batch_data_shardings(dynamic_batch))
+    eval_out_shardings = (None, None)
 
     self._compiled_eval = jax.jit(
         kernel,
@@ -1923,8 +1782,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _mesh_avals(self, tree: Any) -> Any:
     """Turns array leaves into `ShapeDtypeStruct`s on their mesh shardings."""
-    if self._mesh is None:
-      return jax.tree.map(to_aval, tree)
     return jax.tree.map(lambda leaf: to_aval(leaf, self._mesh_sharding(leaf)), tree)
 
   def _batch_avals(self, dynamic_batch: Any) -> Any:
@@ -1934,8 +1791,6 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     rather than applying `in_shardings` first, so unsharded host batches must carry their target
     mesh shardings explicitly.
     """
-    if self._mesh is None:
-      return jax.tree.map(to_aval, dynamic_batch)
     return jax.tree.map(to_aval, dynamic_batch, self._batch_data_shardings(dynamic_batch))
 
   def _compile_eval(self, dummy_data: abstract_engine.TrainerPayload, compiler_options: dict[str, Any] | None) -> None:
@@ -1948,7 +1803,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """
     dynamic_batch, static_batch = _split_static_and_dynamic(self._prepare_batch(dummy_data))
     self._compile_eval_for_batch(dynamic_batch, static_batch)
-    params_pure, rest_pure = self._read_model_pure(self._active_model())
+    params_pure, rest_pure = self._read_model_pure(self._live_model())
     with self._sharding_ctx():
       # `_compile_eval_for_batch` leaves the jitted wrapper here; lowering it replaces it with
       # what it compiles to, which is what `eval_step` then dispatches through.
@@ -1986,7 +1841,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     self._compile_for_batch(dynamic_batch, static_batch)
 
     state_aval = self._mesh_avals(self._read_state_pure())
-    params_pure, rest_pure = self._read_model_pure(self._active_model())
+    params_pure, rest_pure = self._read_model_pure(self._live_model())
     params_aval = self._mesh_avals(params_pure)
     rest_aval = self._mesh_avals(rest_pure)
     batch_aval = self._batch_avals(dynamic_batch)
@@ -2033,13 +1888,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     Returns:
       An un-donated scalar on-device array tracking completion of this pass.
     """
+    model = self._live_model()
     batch = self._prepare_batch(payload)
-
-    if self._state is None:
-      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = self._active_model()
-    if not isinstance(model, nnx.Module):
-      raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
 
     # Wait for previous computations to finish before dispatching the next one to TPU.
     self._throttler.wait_for_next()
@@ -2058,7 +1908,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         # so place uncompiled batches on the target data shardings before tracing.
         inputs = (
             self._place_batch_inputs(dynamic_batch)
-            if self._mesh is not None and not isinstance(self._compiled_fwd_bwd, jax.stages.Compiled)
+            if not isinstance(self._compiled_fwd_bwd, jax.stages.Compiled)
             else dynamic_batch
         )
       # The compiled `fwd_bwd` closes over the static half, so it is passed the traced one only.
@@ -2125,8 +1975,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     # Wait for previous computations to finish before dispatching the update step to TPU.
     self._throttler.wait_for_next()
 
-    if self._state is None:
-      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
+    state = self.state
     state_pure = self._read_state_pure()
     if not self._compiled and self._optimizer_offload_enabled():
       state_pure = self._with_optimizer_on_device(state_pure)
@@ -2151,7 +2000,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
         new_state_pure, grad_norm, is_skipped = self._update_kernel(
             state_pure, self._accumulated_grads, self._accumulated_denominator, mean_loss
         )
-    nnx.update(self._state, new_state_pure)
+    nnx.update(state, new_state_pure)
     self._publish_state(new_state_pure)
     if not self._compiled and self._optimizer_offload_enabled():
       # Back to pinned host memory without Zero-1 sharding, matching the eager update's input.
@@ -2168,7 +2017,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     # donated a late pop raises "Array has been deleted". The norm comes out of the same
     # executable, so its readiness still means the update landed. Tunix v2 does the same.
     self._throttler.add_computation(
-        grad_norm if grad_norm is not None else (self._state if self._state is not None else self._model),
+        grad_norm if grad_norm is not None else state,
         self._metrics_recorder.get_step_metrics(self.train_step),
     )
 
@@ -2207,13 +2056,10 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     Args:
       payload: Packed micro-batch evaluation input.
     """
+    model = self._live_model()
     batch = self._prepare_batch(payload)
 
-    model = self._active_model()
-    if not isinstance(model, nnx.Module):
-      raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
-
-    self._model_graphdef, params, rest = nnx.split(model, nnx.Param, ...)
+    params, rest = self._read_model_pure(model)
 
     # Wait for previous computations to finish before dispatching the next one to TPU.
     self._throttler.wait_for_next()
@@ -2228,7 +2074,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
           self._compile_eval_for_batch(dynamic_batch, static_batch)
         inputs = (
             self._place_batch_inputs(dynamic_batch)
-            if self._mesh is not None and not isinstance(self._compiled_eval, jax.stages.Compiled)
+            if not isinstance(self._compiled_eval, jax.stages.Compiled)
             else dynamic_batch
         )
         loss, aux = self._compiled_eval(params, rest, inputs)
@@ -2250,14 +2096,8 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
           self.record_metrics(key, value, mode=metrics_module.Mode.EVAL)
 
   def _live_model(self) -> nnx.Module:
-    """Returns the model a step reads from the train state.
-
-    A restore or the `state` setter can rebind the model, and `fwd_bwd` reads it
-    from the state for the same reason. Creates the train state on first use.
-    """
-    if self._state is None:
-      self._state = train_state_nnx.TrainStateNNX(self._model, self._optimizer)
-    model = self._active_model()
+    """Returns the live NNX model from the current `TrainStateNNX`."""
+    model = self.state.model
     if not isinstance(model, nnx.Module):
       raise TypeError("MaxTextTrainingEngine requires an NNX model (flax.nnx.Module), got" f" {type(model).__name__}")
     return model
@@ -2271,23 +2111,19 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
     """JIT-compiles the forward-only kernel for a single payload signature."""
     assert self._fwd_only_fn is not None
     self._settle_state(shard_zero1=self._compiled)
-    if self._mesh is None:
-      compiled_fn = jax.jit(self._fwd_only_fn, donate_argnums=())
-    else:
-      params_pure, rest_pure = self._read_model_pure(model)
-      params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
-      rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
-      compiled_fn = jax.jit(
-          self._fwd_only_fn,
-          in_shardings=(
-              None,
-              params_shardings,
-              rest_shardings,
-              self._fwd_only_data_shardings(payload),
-          ),
-          donate_argnums=(),
-      )
-    self._compiled_fwd_only = compiled_fn
+    params_pure, rest_pure = self._read_model_pure(model)
+    params_shardings = jax.tree.map(self._mesh_sharding, params_pure)
+    rest_shardings = jax.tree.map(self._mesh_sharding, rest_pure)
+    self._compiled_fwd_only = jax.jit(
+        self._fwd_only_fn,
+        in_shardings=(
+            None,
+            params_shardings,
+            rest_shardings,
+            self._fwd_only_data_shardings(payload),
+        ),
+        donate_argnums=(),
+    )
     self._compiled_fwd_only_signature = signature
 
   def fwd_only(self, payload: abstract_engine.TrainerPayload) -> Any:
@@ -2534,7 +2370,7 @@ class MaxTextTrainingEngine(abstract_engine.AbstractTrainingEngine):
 
   def _get_trainable_params_state(self) -> Any:
     """Extracts pure parameter weights from the model, excluding optimizer and RNG state."""
-    model = self._active_model()
+    model = self._state.model if self._state is not None else self._model
     if isinstance(model, nnx.Module):
       return nnx.state(model, nnx.Param)
     return self.model

@@ -20,6 +20,7 @@ import math
 import os
 import re
 from types import SimpleNamespace
+import contextlib
 from unittest import mock
 
 from absl.testing import absltest
@@ -693,33 +694,37 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
     m3_moe.validate_moe_config(dense_cfg)
     self.assertEqual(m3_moe.unsupported_moe_settings(dense_cfg), {})
 
-  def test_pyconfig_backend_resolution_and_legacy_knobs(self):
+  @parameterized.named_parameters(("tpu", "tpu"), ("cpu", "cpu"))
+  def test_pyconfig_default_backend_resolution(self, hw):
+    """Verifies the default mini pyconfig resolves to sharded gmm_v2 (with optional ragged_sort) on TPU and CPU."""
     base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
     # Default qwen3.8-flash-next-mini.yml sets megablox=False, use_tokamax_gmm=True, use_gmm_v2=True
     # on both TPU and CPU, enabling sharded EP/TP and ragged_sort.
-    for hw in ("tpu", "cpu"):
-      for overrides, expect_rsort in (
-          (["ici_expert_parallelism=2"], False),
-          (["ici_tensor_parallelism=2"], False),
-          (["ici_expert_parallelism=2", "ici_tensor_parallelism=2", "use_ragged_sort=True"], True),
-      ):
-        cfg = pyconfig.initialize(
-            [
-                "",
-                base_yml,
-                "model_name=qwen3.8-flash-next-mini",
-                f"hardware={hw}",
-                "per_device_batch_size=1",
-                "skip_jax_distributed_system=true",
-            ]
-            + overrides
-        )
-        m3_moe.validate_moe_config(cfg)
-        exec_gmm = m3_moe.moe_from_config(cfg, DefaultSharding())
-        self.assertEqual(exec_gmm.kind, "gmm_v2")
-        self.assertEqual(exec_gmm.experts, "expert")
-        self.assertEqual(exec_gmm.mlp, ("tensor", "tensor_sequence"))
-        self.assertEqual(exec_gmm.use_ragged_sort, expect_rsort)
+    for overrides, expect_rsort in (
+        (["ici_expert_parallelism=2"], False),
+        (["ici_tensor_parallelism=2"], False),
+        (["ici_expert_parallelism=2", "ici_tensor_parallelism=2", "use_ragged_sort=True"], True),
+    ):
+      cfg = pyconfig.initialize(
+          [
+              "",
+              base_yml,
+              "model_name=qwen3.8-flash-next-mini",
+              f"hardware={hw}",
+              "per_device_batch_size=1",
+              "skip_jax_distributed_system=true",
+          ]
+          + overrides
+      )
+      m3_moe.validate_moe_config(cfg)
+      exec_gmm = m3_moe.moe_from_config(cfg, DefaultSharding())
+      self.assertEqual(exec_gmm.kind, "gmm_v2")
+      self.assertEqual(exec_gmm.experts, "expert")
+      self.assertEqual(exec_gmm.mlp, ("tensor", "tensor_sequence"))
+      self.assertEqual(exec_gmm.use_ragged_sort, expect_rsort)
+
+  def test_pyconfig_backend_resolution_and_legacy_knobs(self):
+    base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
 
     # Disabling use_gmm_v2 while keeping use_tokamax_gmm=True resolves to tokamax v1.
     cfg_tok = pyconfig.initialize(
@@ -802,67 +807,101 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
     )
     self.assertEqual(m3_moe.unsupported_moe_settings(cfg_default_mini), {})
 
-    # Non-default unsupported legacy MoE knobs from pyconfig are refused by name.
-    for overrides, pattern in (
-        (["ici_expert_parallelism=2", "use_random_routing=true"], "use_random_routing"),
-        (
-            ["ici_expert_parallelism=2", "eval_ragged_buffer_factor=1.5", "ragged_buffer_factor=1.5"],
-            "eval_ragged_buffer_factor",
-        ),
-        (
-            [
-                "ici_expert_parallelism=2",
-                "moe_dropless_fallback=layer",
-                "ragged_buffer_factor=1.5",
-                "use_ragged_sort=true",
-            ],
-            "moe_dropless_fallback",
-        ),
-        (
-            [
-                "override_model_config=true",
-                "use_tokamax_gmm=false",
-                "use_gmm_v2=false",
-                "megablox=false",
-                "ici_fsdp_parallelism=1",
-                "ici_expert_parallelism=-1",
-            ],
-            "Expert parallelism.*gmm_v2 or tokamax",
-        ),
-        (["ici_expert_parallelism=2", "moe_flat_fsdp_weights=true"], "moe_flat_fsdp_weights"),
-        (["ici_expert_parallelism=2", "shard_exp_on_fsdp=true"], "shard_exp_on_fsdp"),
-        (["ici_expert_parallelism=2", "use_2d_fsdp_sharding=true"], "use_2d_fsdp_sharding"),
-        (["ici_expert_parallelism=2", "moe_fsdp_use_two_stage_all_gather=true"], "moe_fsdp_use_two_stage_all_gather"),
-        (
-            ["ici_expert_parallelism=2", "custom_mesh_and_rule=cp-as-ep", "moe_wo_fsdp_on_mlp=true"],
-            "moe_wo_fsdp_on_mlp",
-        ),
-        (["ici_expert_parallelism=2", "moe_tc_combine=true"], "moe_tc_combine"),
-        (["ici_expert_parallelism=2", "ragged_sort_use_single_sparsecore=true"], "ragged_sort_use_single_sparsecore"),
-        (["ici_expert_parallelism=2", "moe_fused_gmm3d_gmm_combine=false"], "moe_fused_gmm3d_gmm_combine"),
-        (["ici_expert_parallelism=2", "moe_use_megatron_seq_aux_loss=true"], "moe_use_megatron_seq_aux_loss"),
-        (["ici_expert_parallelism=2", "float32_weight_sum=false"], "float32_weight_sum"),
-        (["ici_expert_parallelism=2", "fp8_moe=true"], "fp8_moe"),
-        (["ici_expert_parallelism=2", "moe_quantize_dispatch_fwd_method=rowwise"], "moe_quantize_dispatch_fwd_method"),
-        (["ici_expert_parallelism=2", "moe_pin_sparse_core_all_gathers=true"], "moe_pin_sparse_core_all_gathers"),
-        (["ici_expert_parallelism=2", "use_custom_sort_vjp=false"], "use_custom_sort_vjp"),
-        (["ici_expert_parallelism=2", "merge_gating_gmm=true"], "merge_gating_gmm"),
-    ):
-      cfg_bad = pyconfig.initialize(
+  # Each refusal needs its own pyconfig.initialize, so the cases run as separate (parallelizable) tests.
+  @parameterized.named_parameters(
+      ("use_random_routing", ["ici_expert_parallelism=2", "use_random_routing=true"], "use_random_routing"),
+      (
+          "eval_ragged_buffer_factor",
+          ["ici_expert_parallelism=2", "eval_ragged_buffer_factor=1.5", "ragged_buffer_factor=1.5"],
+          "eval_ragged_buffer_factor",
+      ),
+      (
+          "moe_dropless_fallback",
           [
-              "",
-              base_yml,
-              "model_name=qwen3.8-flash-next-mini",
-              "hardware=tpu",
-              "skip_jax_distributed_system=true",
-          ]
-          + overrides
-      )
-      with self.assertRaisesRegex(ValueError, pattern):
-        m3_moe.validate_moe_config(cfg_bad)
+              "ici_expert_parallelism=2",
+              "moe_dropless_fallback=layer",
+              "ragged_buffer_factor=1.5",
+              "use_ragged_sort=true",
+          ],
+          "moe_dropless_fallback",
+      ),
+      (
+          "auto_ep_with_ragged_dot",
+          [
+              "override_model_config=true",
+              "use_tokamax_gmm=false",
+              "use_gmm_v2=false",
+              "megablox=false",
+              "ici_fsdp_parallelism=1",
+              "ici_expert_parallelism=-1",
+          ],
+          "Expert parallelism.*gmm_v2 or tokamax",
+      ),
+      ("moe_flat_fsdp_weights", ["ici_expert_parallelism=2", "moe_flat_fsdp_weights=true"], "moe_flat_fsdp_weights"),
+      ("shard_exp_on_fsdp", ["ici_expert_parallelism=2", "shard_exp_on_fsdp=true"], "shard_exp_on_fsdp"),
+      ("use_2d_fsdp_sharding", ["ici_expert_parallelism=2", "use_2d_fsdp_sharding=true"], "use_2d_fsdp_sharding"),
+      (
+          "moe_fsdp_use_two_stage_all_gather",
+          ["ici_expert_parallelism=2", "moe_fsdp_use_two_stage_all_gather=true"],
+          "moe_fsdp_use_two_stage_all_gather",
+      ),
+      (
+          "moe_wo_fsdp_on_mlp",
+          ["ici_expert_parallelism=2", "custom_mesh_and_rule=cp-as-ep", "moe_wo_fsdp_on_mlp=true"],
+          "moe_wo_fsdp_on_mlp",
+      ),
+      ("moe_tc_combine", ["ici_expert_parallelism=2", "moe_tc_combine=true"], "moe_tc_combine"),
+      (
+          "ragged_sort_use_single_sparsecore",
+          ["ici_expert_parallelism=2", "ragged_sort_use_single_sparsecore=true"],
+          "ragged_sort_use_single_sparsecore",
+      ),
+      (
+          "moe_fused_gmm3d_gmm_combine",
+          ["ici_expert_parallelism=2", "moe_fused_gmm3d_gmm_combine=false"],
+          "moe_fused_gmm3d_gmm_combine",
+      ),
+      (
+          "moe_use_megatron_seq_aux_loss",
+          ["ici_expert_parallelism=2", "moe_use_megatron_seq_aux_loss=true"],
+          "moe_use_megatron_seq_aux_loss",
+      ),
+      ("float32_weight_sum", ["ici_expert_parallelism=2", "float32_weight_sum=false"], "float32_weight_sum"),
+      ("fp8_moe", ["ici_expert_parallelism=2", "fp8_moe=true"], "fp8_moe"),
+      (
+          "moe_quantize_dispatch_fwd_method",
+          ["ici_expert_parallelism=2", "moe_quantize_dispatch_fwd_method=rowwise"],
+          "moe_quantize_dispatch_fwd_method",
+      ),
+      (
+          "moe_pin_sparse_core_all_gathers",
+          ["ici_expert_parallelism=2", "moe_pin_sparse_core_all_gathers=true"],
+          "moe_pin_sparse_core_all_gathers",
+      ),
+      ("use_custom_sort_vjp", ["ici_expert_parallelism=2", "use_custom_sort_vjp=false"], "use_custom_sort_vjp"),
+      ("merge_gating_gmm", ["ici_expert_parallelism=2", "merge_gating_gmm=true"], "merge_gating_gmm"),
+  )
+  def test_pyconfig_refuses_unsupported_legacy_knobs(self, overrides, pattern):
+    """Verifies non-default unsupported legacy MoE knobs from pyconfig are refused by name."""
+    base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
+    cfg_bad = pyconfig.initialize(
+        [
+            "",
+            base_yml,
+            "model_name=qwen3.8-flash-next-mini",
+            "hardware=tpu",
+            "skip_jax_distributed_system=true",
+        ]
+        + overrides
+    )
+    with self.assertRaisesRegex(ValueError, pattern):
+      m3_moe.validate_moe_config(cfg_bad)
 
+  def test_pyconfig_resolved_gmm_v2_ragged_sort_ep_tp_parity(self):
+    """Verifies the pyconfig-resolved gmm_v2 + ragged_sort executor matches dense on an EP=2, TP=2 mesh."""
     if jax.device_count() < 4:
       self.skipTest(f"Requires >= 4 devices; got {jax.device_count()}.")
+    base_yml = os.path.join(MAXTEXT_CONFIGS_DIR, "base.yml")
     cfg_run = pyconfig.initialize(
         [
             "",
@@ -883,18 +922,18 @@ class ValidateAndResolveMoETest(parameterized.TestCase):
     w_gu_4d = jnp.stack([wi_0, wi_1], axis=2)
     cot = jax.random.normal(jax.random.key(77), x.shape, dtype=jnp.float32)
 
-    def ref_loss_fn(xi, gui, dni):
-      return jnp.sum(m3_moe.DENSE.fused(xi, weights, indices, gui, dni) * cot)
+    def _out_and_grads(ex):
+      # One jitted forward + backward per executor; eager dispatch compiles every primitive separately.
+      def loss_fn(xi, gui, dni):
+        out = ex.fused(xi, weights, indices, gui, dni)
+        return jnp.sum(out * cot), out
 
-    _, ref_grads = jax.value_and_grad(ref_loss_fn, argnums=(0, 1, 2))(x, w_gu_4d, wo)
-    ref_out = m3_moe.DENSE.fused(x, weights, indices, w_gu_4d, wo)
+      (_, out), grads = jax.jit(jax.value_and_grad(loss_fn, argnums=(0, 1, 2), has_aux=True))(x, w_gu_4d, wo)
+      return out, grads
 
+    ref_out, ref_grads = _out_and_grads(m3_moe.DENSE)
     with jax.set_mesh(mesh):
-      got_out = exec_run.fused(x, weights, indices, w_gu_4d, wo)
-      _, got_grads = jax.value_and_grad(
-          lambda xi, gui, dni: jnp.sum(exec_run.fused(xi, weights, indices, gui, dni) * cot),
-          argnums=(0, 1, 2),
-      )(x, w_gu_4d, wo)
+      got_out, got_grads = _out_and_grads(exec_run)
     np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=1e-5, atol=1e-5)
     for g_got, g_ref in zip(got_grads, ref_grads):
       np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-5, atol=1e-5)
@@ -936,20 +975,33 @@ class SingleDeviceParityTest(parameterized.TestCase):
       out = exec_test.fused(x_in, weights, indices, w_gu, w_dn, swiglu_limit=swiglu_limit)
       return jnp.sum(out.astype(jnp.float32) * cotangent)
 
+    # Each path runs inside one jitted program: eager dispatch compiles every primitive of every backend separately.
+    @jax.jit
+    def forward_all(x_in, w0, w1, w_out, w_gu3, w_gu4):
+      return (
+          m3_moe.DENSE(x_in, weights, indices, w0, w1, w_out, swiglu_limit=swiglu_limit),
+          exec_test(x_in, weights, indices, w0, w1, w_out, swiglu_limit=swiglu_limit),
+          exec_test.fused(x_in, weights, indices, w_gu3, w_out, swiglu_limit=swiglu_limit),
+          exec_test.fused(x_in, weights, indices, w_gu4, w_out, swiglu_limit=swiglu_limit),
+      )
+
+    @jax.jit
+    def grads_all(x_in, w0, w1, w_out, w_gu3, w_gu4):
+      return (
+          jax.value_and_grad(ref_sep_loss, argnums=(0, 1, 2, 3))(x_in, w0, w1, w_out),
+          jax.value_and_grad(test_sep_loss, argnums=(0, 1, 2, 3))(x_in, w0, w1, w_out),
+          jax.value_and_grad(test_fused3d_loss, argnums=(0, 1, 2))(x_in, w_gu3, w_out),
+          jax.value_and_grad(test_fused4d_loss, argnums=(0, 1, 2))(x_in, w_gu4, w_out),
+      )
+
     with jax.set_mesh(mesh):
-      ref_out = m3_moe.DENSE(x, weights, indices, wi_0, wi_1, wo, swiglu_limit=swiglu_limit)
-      sep_out = exec_test(x, weights, indices, wi_0, wi_1, wo, swiglu_limit=swiglu_limit)
-      f3d_out = exec_test.fused(x, weights, indices, w_gu_3d, wo, swiglu_limit=swiglu_limit)
-      f4d_out = exec_test.fused(x, weights, indices, w_gu_4d, wo, swiglu_limit=swiglu_limit)
+      ref_out, sep_out, f3d_out, f4d_out = forward_all(x, wi_0, wi_1, wo, w_gu_3d, w_gu_4d)
 
       np.testing.assert_allclose(sep_out, ref_out, rtol=tol, atol=tol)
       np.testing.assert_allclose(f3d_out, ref_out, rtol=tol, atol=tol)
       np.testing.assert_allclose(f4d_out, ref_out, rtol=tol, atol=tol)
 
-      _, ref_grads = jax.value_and_grad(ref_sep_loss, argnums=(0, 1, 2, 3))(x, wi_0, wi_1, wo)
-      _, sep_grads = jax.value_and_grad(test_sep_loss, argnums=(0, 1, 2, 3))(x, wi_0, wi_1, wo)
-      _, f3d_grads = jax.value_and_grad(test_fused3d_loss, argnums=(0, 1, 2))(x, w_gu_3d, wo)
-      _, f4d_grads = jax.value_and_grad(test_fused4d_loss, argnums=(0, 1, 2))(x, w_gu_4d, wo)
+      (_, ref_grads), (_, sep_grads), (_, f3d_grads), (_, f4d_grads) = grads_all(x, wi_0, wi_1, wo, w_gu_3d, w_gu_4d)
 
       for g_got, g_ref in zip(sep_grads, ref_grads):
         np.testing.assert_allclose(g_got, g_ref, rtol=tol, atol=tol)
@@ -964,7 +1016,8 @@ class SingleDeviceParityTest(parameterized.TestCase):
       np.testing.assert_allclose(f4d_grads[2], ref_grads[3], rtol=tol, atol=tol)
 
       # Perturbation negative control: swapping gate and up weights must fire clearly.
-      swapped_out = exec_test(x, weights, indices, wi_1, wi_0, wo, swiglu_limit=swiglu_limit)
+      # Reuses the compiled forward program with gate and up weights swapped.
+      swapped_out = forward_all(x, wi_1, wi_0, wo, w_gu_3d, w_gu_4d)[1]
       self.assertGreater(float(jnp.max(jnp.abs(swapped_out.astype(jnp.float32) - ref_out.astype(jnp.float32)))), 1e-3)
 
   def test_capacity_factor_and_ragged_buffer_dropping_with_negative_controls(self):
@@ -992,6 +1045,192 @@ class SingleDeviceParityTest(parameterized.TestCase):
       tok_rbf = m3_moe.MoEExecutor("tokamax", ragged_buffer_factor=0.25)(x, weights, indices, wi_0, wi_1, wo)
       np.testing.assert_allclose(tok_rbf, ragged_rbf, rtol=1e-5, atol=1e-5)
       self.assertGreater(float(jnp.max(jnp.abs(tok_rbf - dropless))), 1e-2)
+
+  @parameterized.named_parameters(
+      ("ragged_dot", "ragged_dot"),
+      ("tokamax", "tokamax"),
+  )
+  def test_grouped_matmul_unassigned_tail_rows_zeroed_in_fwd_and_bwd(self, backend):
+    key = jax.random.key(314)
+    k1, k2, k3 = jax.random.split(key, 3)
+    m, valid_n, k, n = 16, 10, 12, 8
+    group_sizes = jnp.array([4, 0, 6, 0], dtype=jnp.int32)
+    lhs_valid = jax.random.normal(k1, (valid_n, k), dtype=jnp.float32)
+    rhs = jax.random.normal(k2, (4, k, n), dtype=jnp.float32)
+    cot_valid = jax.random.normal(k3, (valid_n, n), dtype=jnp.float32)
+
+    lhs_padded = jnp.concatenate([lhs_valid, jnp.full((m - valid_n, k), 500.0, dtype=jnp.float32)], axis=0)
+    cot_padded = jnp.concatenate([cot_valid, jnp.full((m - valid_n, n), -700.0, dtype=jnp.float32)], axis=0)
+
+    ref_out, ref_vjp = jax.vjp(
+        lambda l, r: m3_moe.grouped_matmul(l, r, group_sizes, backend="ragged_dot", is_tpu=False),
+        lhs_valid,
+        rhs,
+    )
+    ref_dlhs, ref_drhs = ref_vjp(cot_valid)
+
+    use_tpu_path = backend == "tokamax"
+    with contextlib.ExitStack() as stack:
+      if use_tpu_path:
+
+        def _fake_gmm_v2(lhs, rhs, group_sizes, *, transpose_rhs=False, preferred_element_type=None, **kw):
+          del kw
+          rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
+          res = jax.lax.ragged_dot(lhs, rhs_eff, group_sizes, preferred_element_type=jnp.float32)
+          return res.astype(preferred_element_type) if preferred_element_type is not None else res
+
+        def _fake_tgmm_v2(lhs, rhs, group_sizes, *, num_actual_groups=None, preferred_element_type=None, **kw):
+          del kw
+          res = jax.lax.ragged_dot_general(
+              lhs,
+              rhs,
+              group_sizes,
+              ragged_dot_dimension_numbers=jax.lax.RaggedDotDimensionNumbers(
+                  dot_dimension_numbers=(((0,), (0,)), ((), ())),
+                  lhs_ragged_dimensions=(0,),
+                  rhs_group_dimensions=(),
+              ),
+              preferred_element_type=jnp.float32,
+          )
+          if num_actual_groups is not None:
+            res = res[:num_actual_groups]
+          return res.astype(preferred_element_type) if preferred_element_type is not None else res
+
+        stack.enter_context(mock.patch.object(gmm_v2, "gmm_v2", side_effect=_fake_gmm_v2))
+        stack.enter_context(mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=_fake_tgmm_v2))
+      out, vjp_fn = jax.vjp(
+          lambda l, r: m3_moe.grouped_matmul(
+              l,
+              r,
+              group_sizes,
+              backend="gmm_v2" if use_tpu_path else backend,
+              is_tpu=use_tpu_path,
+          ),
+          lhs_padded,
+          rhs,
+      )
+      dlhs, drhs = vjp_fn(cot_padded)
+
+    np.testing.assert_allclose(out[:valid_n], ref_out, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(out[valid_n:]), np.zeros((m - valid_n, n), dtype=np.float32))
+    np.testing.assert_allclose(dlhs[:valid_n], ref_dlhs, rtol=1e-5, atol=1e-5)
+    np.testing.assert_array_equal(np.asarray(dlhs[valid_n:]), np.zeros((m - valid_n, k), dtype=np.float32))
+    np.testing.assert_allclose(drhs, ref_drhs, rtol=1e-5, atol=1e-5)
+
+    if backend == "tokamax":
+      lhs_nan = jnp.concatenate([lhs_valid, jnp.full((m - valid_n, k), jnp.nan, dtype=jnp.float32)], axis=0)
+      cot_nan = jnp.concatenate([cot_valid, jnp.full((m - valid_n, n), jnp.nan, dtype=jnp.float32)], axis=0)
+      captured_pads = {}
+
+      def mock_gmm(*args, **kwargs):
+        lhs_arg = kwargs.get("lhs", args[0] if args else None)
+        rhs_arg = kwargs.get("rhs", args[1] if len(args) > 1 else None)
+        rhs_eff = rhs_arg.swapaxes(1, 2) if kwargs.get("transpose_rhs", False) else rhs_arg
+        out_dtype = kwargs.get("preferred_element_type", lhs_arg.dtype)
+        if "fwd_lhs_pad" not in captured_pads:
+          captured_pads["fwd_lhs_pad"] = np.asarray(lhs_arg)
+          return jnp.zeros((lhs_arg.shape[0], rhs_eff.shape[2]), dtype=out_dtype)
+        captured_pads["bwd_grad_pad"] = np.asarray(lhs_arg)
+        return jnp.zeros((lhs_arg.shape[0], rhs_eff.shape[2]), dtype=out_dtype)
+
+      def mock_tgmm(*args, **kwargs):
+        lhs_arg = kwargs.get("lhs", args[0] if args else None)
+        rhs_arg = kwargs.get("rhs", args[1] if len(args) > 1 else None)
+        num_groups = kwargs.get("num_actual_groups", rhs.shape[0])
+        captured_pads["bwd_lhs_pad"] = np.asarray(lhs_arg)
+        return jnp.zeros((num_groups, lhs_arg.shape[1], rhs_arg.shape[1]), dtype=rhs.dtype)
+
+      with (
+          mock.patch.object(gmm_v2, "gmm_v2", side_effect=mock_gmm),
+          mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=mock_tgmm),
+      ):
+        tpu_out, tpu_vjp = jax.vjp(
+            lambda l, r: m3_moe.grouped_matmul(l, r, group_sizes, backend="gmm_v2", is_tpu=True),
+            lhs_nan,
+            rhs,
+        )
+        tpu_dlhs, tpu_drhs = tpu_vjp(cot_nan)
+
+      self.assertFalse(np.isnan(captured_pads["fwd_lhs_pad"]).any())
+      self.assertFalse(np.isnan(captured_pads["bwd_lhs_pad"]).any())
+      self.assertFalse(np.isnan(captured_pads["bwd_grad_pad"]).any())
+      self.assertFalse(np.isnan(np.asarray(tpu_out)).any())
+      self.assertFalse(np.isnan(np.asarray(tpu_dlhs)).any())
+      self.assertFalse(np.isnan(np.asarray(tpu_drhs)).any())
+
+  def test_grouped_unsharded_fused_without_active_mesh(self):
+    x, weights, indices, _ = _make_routing_inputs(batch=2, length=3, embed=16, num_experts=4, top_k=2)
+    indices = indices.at[0, 0, 1].set(-1)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=16, mlp=12)
+    w_gu_4d = jnp.stack([wi_0, wi_1], axis=2)
+    ref = m3_moe.grouped_unsharded_fused(
+        x, weights, indices, w_gu_4d, wo, swiglu_limit=1.2, executor=m3_moe.MoEExecutor("ragged_dot"), is_tpu=False
+    )
+    tok = m3_moe.grouped_unsharded_fused(
+        x, weights, indices, w_gu_4d, wo, swiglu_limit=1.2, executor=m3_moe.MoEExecutor("tokamax"), is_tpu=False
+    )
+    np.testing.assert_allclose(tok, ref, rtol=1e-5, atol=1e-5)
+
+  def test_grouped_matmul_gmm_v2_forwards_highest_precision_in_fwd_and_bwd(self):
+    lhs = jax.random.normal(jax.random.key(61), (8, 16), dtype=jnp.bfloat16)
+    rhs = jax.random.normal(jax.random.key(62), (2, 16, 12), dtype=jnp.bfloat16)
+    group_sizes = jnp.array([4, 4], dtype=jnp.int32)
+    cotangent = jax.random.normal(jax.random.key(63), (8, 12), dtype=jnp.bfloat16)
+    seen_tgmm_prec: list[jax.lax.Precision] = []
+    seen_ctx_fp32: list[bool] = []
+
+    def fake_gmm_v2(
+        *, lhs, rhs, group_sizes, rhs_scale, tile_info, preferred_element_type, maybe_quantize_lhs, transpose_rhs=False
+    ):
+      del rhs_scale, tile_info, maybe_quantize_lhs
+      rhs_eff = rhs.swapaxes(1, 2) if transpose_rhs else rhs
+      return jax.lax.ragged_dot(lhs, rhs_eff, group_sizes, preferred_element_type=jnp.float32).astype(
+          preferred_element_type
+      )
+
+    def fake_tgmm_v2(
+        *, lhs, rhs, group_sizes, num_actual_groups, rhs_scale, precision, preferred_element_type, tile_info
+    ):
+      del rhs_scale, tile_info
+      seen_tgmm_prec.append(precision)
+      _, vjp_fn = jax.vjp(
+          lambda r_w: jax.lax.ragged_dot(lhs, r_w, group_sizes, preferred_element_type=jnp.float32),
+          jnp.zeros((num_actual_groups, lhs.shape[1], rhs.shape[1]), dtype=lhs.dtype),
+      )
+      (drhs,) = vjp_fn(rhs.astype(jnp.float32))
+      return drhs.astype(preferred_element_type)
+
+    orig_ctx = m3_moe._pallas_matmul_precision_context  # pylint: disable=protected-access
+
+    def spy_ctx(dtype, *, force_fp32=False):
+      seen_ctx_fp32.append(bool(force_fp32))
+      return orig_ctx(dtype, force_fp32=force_fp32)
+
+    with (
+        mock.patch.object(gmm_v2, "gmm_v2", side_effect=fake_gmm_v2),
+        mock.patch.object(tgmm_v2, "tgmm_v2", side_effect=fake_tgmm_v2),
+        mock.patch.object(m3_moe, "_pallas_matmul_precision_context", side_effect=spy_ctx),
+    ):
+      jax.value_and_grad(
+          lambda l, r: jnp.sum(
+              m3_moe.grouped_matmul(l, r, group_sizes, backend="gmm_v2", is_tpu=True, precision=jax.lax.Precision.HIGHEST)
+              * cotangent
+          ),
+          argnums=(0, 1),
+      )(lhs, rhs)
+      self.assertEqual(seen_tgmm_prec, [jax.lax.Precision.HIGHEST])
+      self.assertEqual(seen_ctx_fp32, [True, True])
+      seen_tgmm_prec.clear()
+      seen_ctx_fp32.clear()
+      jax.value_and_grad(
+          lambda l, r: jnp.sum(
+              m3_moe.grouped_matmul(l, r, group_sizes, backend="gmm_v2", is_tpu=True, precision=jax.lax.Precision.DEFAULT)
+              * cotangent
+          ),
+          argnums=(0, 1),
+      )(lhs, rhs)
+      self.assertEqual(seen_tgmm_prec, [jax.lax.Precision.DEFAULT])
+      self.assertEqual(seen_ctx_fp32, [False, False])
 
 
 def _ep_rbf_drop_indices(
@@ -1101,7 +1340,9 @@ class MultiDeviceEPAndTPTest(parameterized.TestCase):
       y = jnp.concatenate(chunks, axis=0)
       return jnp.sum(y * cotangent), y
 
-    (_, ref_out), ref_sep_grads = jax.value_and_grad(dp_ref_step, argnums=(0, 1, 2, 3), has_aux=True)(x, wi_0, wi_1, wo)
+    (_, ref_out), ref_sep_grads = jax.jit(jax.value_and_grad(dp_ref_step, argnums=(0, 1, 2, 3), has_aux=True))(
+        x, wi_0, wi_1, wo
+    )
     mesh = create_mesh(ici=ici, devices=jax.devices()[: (ici["fsdp"] * ici["expert"] * ici["tensor"])])
     exec_dist = m3_moe.MoEExecutor(
         kind=kind,
@@ -1134,9 +1375,13 @@ class MultiDeviceEPAndTPTest(parameterized.TestCase):
         y = exec_dist(x_in, w_d, idx_d, w0, w1, w_out)
         return jnp.sum(y * cot_d), y
 
-      (_, dist_out), dist_grads = jax.jit(jax.value_and_grad(sep_step, argnums=(0, 1, 2, 3), has_aux=True))(
-          x_d, wi0_d, wi1_d, wo_d
+      # Compile each distributed step once and reuse the executable for both the parity run and the HLO checks.
+      sep_compiled = (
+          jax.jit(jax.value_and_grad(sep_step, argnums=(0, 1, 2, 3), has_aux=True))
+          .lower(x_d, wi0_d, wi1_d, wo_d)
+          .compile()
       )
+      (_, dist_out), dist_grads = sep_compiled(x_d, wi0_d, wi1_d, wo_d)
 
       np.testing.assert_allclose(np.asarray(dist_out), np.asarray(ref_out), rtol=1e-4, atol=1e-4)
       for g_got, g_ref in zip(dist_grads, ref_sep_grads):
@@ -1159,12 +1404,17 @@ class MultiDeviceEPAndTPTest(parameterized.TestCase):
             atol=1e-4,
         )
 
-      _, f4_grads = jax.jit(
-          jax.value_and_grad(
-              lambda x_in, gu, dn: jnp.sum(exec_dist.fused(x_in, w_d, idx_d, gu, dn) * cot_d),
-              argnums=(0, 1, 2),
+      f4_compiled = (
+          jax.jit(
+              jax.value_and_grad(
+                  lambda x_in, gu, dn: jnp.sum(exec_dist.fused(x_in, w_d, idx_d, gu, dn) * cot_d),
+                  argnums=(0, 1, 2),
+              )
           )
-      )(x_d, gu4_d, wo_d)
+          .lower(x_d, gu4_d, wo_d)
+          .compile()
+      )
+      _, f4_grads = f4_compiled(x_d, gu4_d, wo_d)
       np.testing.assert_allclose(
           np.asarray(f4_grads[1]),
           np.asarray(jnp.stack([ref_sep_grads[1], ref_sep_grads[2]], axis=2)),
@@ -1172,12 +1422,7 @@ class MultiDeviceEPAndTPTest(parameterized.TestCase):
           atol=1e-4,
       )
 
-      hlo = (
-          jax.jit(jax.value_and_grad(sep_step, argnums=(0, 1, 2, 3), has_aux=True))
-          .lower(x_d, wi0_d, wi1_d, wo_d)
-          .compile()
-          .as_text()
-      )
+      hlo = sep_compiled.as_text()
       full_expert_ag = [
           ln for ln in hlo.splitlines() if _ALL_GATHER_OP_RE.search(ln) and re.search(r"f32\[8,[0-9,]+\]", ln)
       ]
@@ -1191,17 +1436,7 @@ class MultiDeviceEPAndTPTest(parameterized.TestCase):
         ]
         self.assertEmpty(any_float_ag, msg=f"Expected zero float all-gather when fsdp=1; got {any_float_ag}")
 
-      hlo_f4 = (
-          jax.jit(
-              jax.value_and_grad(
-                  lambda x_in, gu, dn: jnp.sum(exec_dist.fused(x_in, w_d, idx_d, gu, dn) * cot_d),
-                  argnums=(0, 1, 2),
-              )
-          )
-          .lower(x_d, gu4_d, wo_d)
-          .compile()
-          .as_text()
-      )
+      hlo_f4 = f4_compiled.as_text()
       full_expert_ag_f4 = [
           ln for ln in hlo_f4.splitlines() if _ALL_GATHER_OP_RE.search(ln) and re.search(r"f32\[8,[0-9,]+\]", ln)
       ]
@@ -1267,17 +1502,18 @@ class MultiDeviceEPAndTPTest(parameterized.TestCase):
         )
         mesh = create_mesh(ici=ici, devices=jax.devices()[: (ici["fsdp"] * ici["expert"] * ici["tensor"])])
         with jax.set_mesh(mesh):
-          rbf_out = m3_moe.MoEExecutor(
+          rbf_exec = m3_moe.MoEExecutor(
               kind=kind,
               batch=("data", "fsdp", "expert"),
               experts="expert",
               mlp="tensor",
               ragged_buffer_factor=ragged_buffer_factor,
-          )(x, weights, skew_idx, wi_0, wi_1, wo)
-          dropless_out = m3_moe.DENSE(x, weights, skew_idx, wi_0, wi_1, wo)
+          )
+          rbf_out = jax.jit(rbf_exec)(x, weights, skew_idx, wi_0, wi_1, wo)
+          dropless_out = jax.jit(m3_moe.DENSE)(x, weights, skew_idx, wi_0, wi_1, wo)
         self.assertGreater(float(jnp.max(jnp.abs(rbf_out - dropless_out))), 1e-2)
 
-  def test_scanned_layers_preserve_paths_and_match_unscanned_under_ep_and_tp(self):
+  def test_scan_layers_preserve_paths_and_match_unscanned_under_ep_and_tp(self):
     ici = self._ep_tp_layouts()[0]
     mesh = create_mesh(ici=ici, devices=jax.devices()[: (ici["fsdp"] * ici["expert"] * ici["tensor"])])
     sharding = DefaultSharding()
@@ -2213,7 +2449,7 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ("unscanned_tokamax", False, True),
-      ("scanned_tokamax", True, True),
+      ("scan_layers_tokamax", True, True),
   )
   def test_qwen3_8_sparse_moe_block_ep_tp_forward_and_grad_parity(self, scan_layers, use_tokamax_gmm):
     n = jax.device_count()
@@ -2324,11 +2560,15 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
             err_msg=f"Gradient mismatch at leaf {p_dist}",
         )
 
+  # The (EP, TP) and (FSDP, EP) meshes each compile a full-model train step, so they run as separate
+  # (parallelizable) cases against the same single-device reference.
   @parameterized.named_parameters(
-      ("unscanned_tokamax", False, True),
-      ("scanned_tokamax", True, True),
+      ("unscanned_tokamax_tp", False, True, "tp"),
+      ("unscanned_tokamax_ep", False, True, "ep"),
+      ("scan_layers_tokamax_tp", True, True, "tp"),
+      ("scan_layers_tokamax_ep", True, True, "ep"),
   )
-  def test_qwen3_8_full_model_ep_forward_and_all_leaf_grad_parity(self, scan_layers, use_tokamax_gmm):
+  def test_qwen3_8_full_model_ep_forward_and_all_leaf_grad_parity(self, scan_layers, use_tokamax_gmm, mesh_kind):
     n = jax.device_count()
     if n < 4:
       self.skipTest(f"Requires >= 4 devices; got {n}.")
@@ -2339,11 +2579,11 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
     targets = jax.random.randint(jax.random.key(6), (batch, 8), 1, cfg.vocab_size, dtype=jnp.int32)
     seg_ids = jnp.array([[1, 1, 1, 1, 2, 2, 0, 0]] * batch, dtype=jnp.int32)
 
+    # Models are built eagerly: once the per-op init cache is warm an eager build takes about a second, while a jitted
+    # build compiles the whole initializer graph again for every mesh (tens of seconds each on CPU).
     mesh_1 = create_mesh(devices=jax.devices()[:1])
     with jax.set_mesh(mesh_1):
-      ref_model = nnx.jit(
-          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_1, rngs=nnx.Rngs(params=0))
-      )()
+      ref_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_1, rngs=nnx.Rngs(params=0))
       ref_paths = {path for path, _ in nnx.to_flat_state(nnx.state(ref_model, nnx.Param))}
       ref_loss, ref_grads = nnx.jit(
           nnx.value_and_grad(
@@ -2351,14 +2591,21 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
           )
       )(ref_model)
 
-    # Verify EP + FSDP + TP `out_sharding` metadata (experts + depthwise `conv1d`) and 100% all-leaf grad parity.
+    batch_data = (tokens, targets, seg_ids)
+    if mesh_kind == "tp":
+      self._assert_full_model_tp_parity(cfg, batch_data, ref_loss, ref_grads)
+    else:
+      self._assert_full_model_ep_parity(cfg, batch_data, ref_loss, ref_grads, ref_paths)
+
+  def _assert_full_model_tp_parity(self, cfg, batch_data, ref_loss, ref_grads):
+    """Verifies EP + FSDP + TP `out_sharding` metadata (experts + depthwise `conv1d`) and all-leaf grad parity."""
+    n, scan_layers = jax.device_count(), cfg.scan_layers
+    tokens, targets, seg_ids = batch_data
     ici_tp = {"fsdp": 2, "expert": 2, "tensor": 2} if n >= 8 else {"fsdp": 1, "expert": 2, "tensor": 2}
     tp_devs = ici_tp["fsdp"] * ici_tp["expert"] * ici_tp["tensor"]
     mesh_tp = create_mesh(ici=ici_tp, devices=jax.devices()[:tp_devs])
     with jax.set_mesh(mesh_tp):
-      tp_model = nnx.jit(
-          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_tp, rngs=nnx.Rngs(params=0))
-      )()
+      tp_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_tp, rngs=nnx.Rngs(params=0))
       if scan_layers:
         gu_var = tp_model.decoder.cycles.gdn_0.mlp.experts.gate_up_proj
         dn_var = tp_model.decoder.cycles.gdn_0.mlp.experts.down_proj
@@ -2421,14 +2668,15 @@ class Qwen3_8LiveAdoptionTest(parameterized.TestCase):
             err_msg=f"TP gradient mismatch at leaf {p_tp}",
         )
 
-    # Verify 100% all-leaf backward parameter gradient parity across the entire model under FSDP + EP.
+  def _assert_full_model_ep_parity(self, cfg, batch_data, ref_loss, ref_grads, ref_paths):
+    """Verifies 100% all-leaf backward parameter gradient parity across the entire model under FSDP + EP."""
+    n, scan_layers = jax.device_count(), cfg.scan_layers
+    tokens, targets, seg_ids = batch_data
     ici_ep = {"fsdp": 2, "expert": 4, "tensor": 1} if n >= 8 else {"fsdp": 2, "expert": 2, "tensor": 1}
     ep_devs = ici_ep["fsdp"] * ici_ep["expert"] * ici_ep["tensor"]
     mesh_ep = create_mesh(ici=ici_ep, devices=jax.devices()[:ep_devs])
     with jax.set_mesh(mesh_ep):
-      dist_model = nnx.jit(
-          lambda: modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_ep, rngs=nnx.Rngs(params=0))
-      )()
+      dist_model = modeling_qwen3_8_flash_next.Qwen3_8FlashNextModel(cfg, mesh=mesh_ep, rngs=nnx.Rngs(params=0))
       dist_paths = {path for path, _ in nnx.to_flat_state(nnx.state(dist_model, nnx.Param))}
       self.assertEqual(dist_paths, ref_paths)
       ep_conv = (
@@ -2728,6 +2976,53 @@ class ValidationErrorTest(parameterized.TestCase):
       self.assertIsNotNone(re.search(r"f32\[8,[0-9,]+\]", line))
     self.assertIsNone(_ALL_GATHER_OP_RE.search(async_done_line.split("=", 1)[1]))
 
+  def test_grouped_unsharded_fused_cpu_host_with_is_tpu_true_falls_back_safely(self):
+    """Verifies grouped_unsharded_fused(..., is_tpu=True) does not crash when local devices are CPU or empty."""
+    x, weights, indices, _ = _make_routing_inputs(batch=2, length=4, embed=16, num_experts=4, top_k=2)
+    wi_0, wi_1, wo = _make_expert_weights(num_experts=4, embed=16, mlp=8)
+    w_gu = jnp.stack([wi_0, wi_1], axis=2)
+    ref = m3_moe.routed_experts_fused(x, weights, indices, w_gu, wo, executor=m3_moe.DENSE)
+
+    for kind in ("dense", "ragged_dot", "gmm_v2", "tokamax"):
+      out_cpu = m3_moe.grouped_unsharded_fused(
+          x, weights, indices, w_gu, wo, executor=m3_moe.MoEExecutor(kind=kind), is_tpu=True
+      )
+      np.testing.assert_allclose(np.asarray(out_cpu), np.asarray(ref), rtol=1e-4, atol=1e-4)
+
+    with mock.patch.object(jax, "local_devices", return_value=[]):
+      out_empty = m3_moe.grouped_unsharded_fused(
+          jnp.asarray(np.asarray(x)),
+          weights,
+          indices,
+          w_gu,
+          wo,
+          executor=m3_moe.MoEExecutor(kind="gmm_v2"),
+          is_tpu=True,
+      )
+      np.testing.assert_allclose(np.asarray(out_empty), np.asarray(ref), rtol=1e-4, atol=1e-4)
+
+  def test_grouped_unsharded_fused_abstract_mesh_named_sharding_lowers_cleanly(self):
+    """Verifies grouped_unsharded_fused lowers cleanly on inputs carrying AbstractMesh NamedSharding."""
+    abs_mesh = jax.sharding.AbstractMesh((1,), ("d",), axis_types=(jax.sharding.AxisType.Auto,))
+    abs_shd = jax.sharding.NamedSharding(abs_mesh, P())
+    x_sds = jax.ShapeDtypeStruct((2, 4, 16), jnp.float32, sharding=abs_shd)
+    w_sds = jax.ShapeDtypeStruct((2, 4, 2), jnp.float32, sharding=abs_shd)
+    idx_sds = jax.ShapeDtypeStruct((2, 4, 2), jnp.int32, sharding=abs_shd)
+    gu_sds = jax.ShapeDtypeStruct((4, 16, 2, 8), jnp.float32, sharding=abs_shd)
+    wo_sds = jax.ShapeDtypeStruct((4, 8, 16), jnp.float32, sharding=abs_shd)
+    lowered = (
+        jax.jit(
+            lambda x_i, w_i, idx_i, gu_i, wo_i: m3_moe.grouped_unsharded_fused(
+                x_i, w_i, idx_i, gu_i, wo_i, executor=m3_moe.MoEExecutor(kind="tokamax"), is_tpu=True
+            )
+        )
+        .trace(x_sds, w_sds, idx_sds, gu_sds, wo_sds)
+        .lower(lowering_platforms=("cpu",))
+    )
+    hlo_txt = lowered.as_text()
+    self.assertIn("func.func public @main", hlo_txt)
+    self.assertIn("tensor<2x4x16xf32>", hlo_txt)
+
 
 class MoEDroplessOverflowBufferTest(parameterized.TestCase):
   """Verifies capacity-bounded EP receive buffer + conditional overflow rounds (`moe_dropless_buffer_factor`)."""
@@ -2797,17 +3092,30 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
       )
 
     # Unwired models must allow default -1.0 and fail closed on explicit moe_dropless_buffer_factor overrides.
-    for unwired_model in ("glm5.3-flash", "granitemoe"):
-      m3_moe.validate_moe_config(
-          SimpleNamespace(model_name=unwired_model, num_experts=8, moe_dropless_buffer_factor=-1.0),
-          check_executor_backend=False,
-      )
-      for explicit_dbf in (0.0, 1.5):
-        with self.assertRaisesRegex(ValueError, "moe_dropless_buffer_factor"):
-          m3_moe.validate_moe_config(
-              SimpleNamespace(model_name=unwired_model, num_experts=8, moe_dropless_buffer_factor=explicit_dbf),
-              check_executor_backend=False,
-          )
+    m3_moe.validate_moe_config(
+        SimpleNamespace(model_name="unwired-moe-model", num_experts=8, moe_dropless_buffer_factor=-1.0),
+        check_executor_backend=False,
+    )
+    for explicit_dbf in (0.0, 1.5):
+      with self.assertRaisesRegex(ValueError, "moe_dropless_buffer_factor"):
+        m3_moe.validate_moe_config(
+            SimpleNamespace(model_name="unwired-moe-model", num_experts=8, moe_dropless_buffer_factor=explicit_dbf),
+            check_executor_backend=False,
+        )
+
+    for wired_model in ("glm5.3-flash", "granite-3.0-1b-a400m", "granitemoe"):
+      for valid_dbf in (-1.0, 0.0, 1.5):
+        m3_models.validate_model_moe_config(
+            SimpleNamespace(
+                model_name=wired_model,
+                num_experts=8,
+                sparse_matmul=True,
+                use_tokamax_gmm=True,
+                use_gmm_v2=True,
+                megablox=False,
+                moe_dropless_buffer_factor=valid_dbf,
+            )
+        )
 
   @parameterized.named_parameters(
       ("auto_m1_ep4", -1.0, 4, 1),
@@ -2869,7 +3177,9 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
     for g_got, g_ref in zip(grads_fused, grads_ref_fused):
       np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
 
-  def test_extreme_and_half_skew_trigger_overflow_rounds_with_zero_dropped_tokens(self):
+  # Each skew pattern compiles six EP programs, so the two patterns run as separate (parallelizable) cases.
+  @parameterized.named_parameters(("full_skew", True), ("half_skew", False))
+  def test_extreme_and_half_skew_trigger_overflow_rounds_with_zero_dropped_tokens(self, full_skew):
     if jax.device_count() < 4:
       self.skipTest("Requires >= 4 JAX devices.")
     mesh = create_mesh(ici={"fsdp": 1, "expert": 4, "tensor": 1}, devices=jax.devices()[:4])
@@ -2885,54 +3195,51 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
     w_dn = wo
     target = jax.random.normal(jax.random.PRNGKey(99), x.shape, dtype=jnp.float32)
 
-    # Case 1: 100% of tokens from all 4 EP ranks route to EP rank 0 experts {0, 1} -> 4.0x load on rank 0.
-    full_skew_indices = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, 8, 2))
-    stats_1p25 = m3_moe.compute_ep_overflow_stats(
-        full_skew_indices, num_experts=8, ep_size=4, dropless_buffer_factor=1.25
-    )
-    self.assertTrue(stats_1p25["overflow_triggered"])
-    self.assertEqual(stats_1p25["overflow_rounds"], 3)
-    self.assertEqual(stats_1p25["tokens_dropped"], 0)
-    self.assertAlmostEqual(stats_1p25["max_load_factor"], 4.0)
+    if full_skew:
+      # Case 1: 100% of tokens from all 4 EP ranks route to EP rank 0 experts {0, 1} -> 4.0x load on rank 0.
+      idx_case = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, 8, 2))
+      stats_1p25 = m3_moe.compute_ep_overflow_stats(idx_case, num_experts=8, ep_size=4, dropless_buffer_factor=1.25)
+      self.assertTrue(stats_1p25["overflow_triggered"])
+      self.assertEqual(stats_1p25["overflow_rounds"], 3)
+      self.assertEqual(stats_1p25["tokens_dropped"], 0)
+      self.assertAlmostEqual(stats_1p25["max_load_factor"], 4.0)
 
-    stats_1p5 = m3_moe.compute_ep_overflow_stats(full_skew_indices, num_experts=8, ep_size=4, dropless_buffer_factor=1.5)
-    self.assertTrue(stats_1p5["overflow_triggered"])
-    self.assertEqual(stats_1p5["overflow_rounds"], 2)
-    self.assertEqual(stats_1p5["tokens_dropped"], 0)
+      stats_1p5 = m3_moe.compute_ep_overflow_stats(idx_case, num_experts=8, ep_size=4, dropless_buffer_factor=1.5)
+      self.assertTrue(stats_1p5["overflow_triggered"])
+      self.assertEqual(stats_1p5["overflow_rounds"], 2)
+      self.assertEqual(stats_1p5["tokens_dropped"], 0)
+    else:
+      # Case 2: 50% of sequence positions forced to EP rank 0 experts {0, 1} -> ~2.5x load on rank 0.
+      seq_pos = jnp.arange(8, dtype=jnp.int32)
+      is_half_skew = (seq_pos % 2 == 0)[None, :, None]
+      rank0_pair = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, 8, 2))
+      idx_case = jnp.where(is_half_skew, rank0_pair, indices)
+      stats_half = m3_moe.compute_ep_overflow_stats(idx_case, num_experts=8, ep_size=4, dropless_buffer_factor=1.5)
+      self.assertTrue(stats_half["overflow_triggered"])
+      self.assertGreaterEqual(stats_half["overflow_rounds"], 1)
+      self.assertEqual(stats_half["tokens_dropped"], 0)
 
-    # Case 2: 50% of sequence positions forced to EP rank 0 experts {0, 1} -> ~2.5x load on rank 0.
-    seq_pos = jnp.arange(8, dtype=jnp.int32)
-    is_half_skew = (seq_pos % 2 == 0)[None, :, None]
-    rank0_pair = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), (4, 8, 2))
-    half_skew_indices = jnp.where(is_half_skew, rank0_pair, indices)
-    stats_half = m3_moe.compute_ep_overflow_stats(half_skew_indices, num_experts=8, ep_size=4, dropless_buffer_factor=1.5)
-    self.assertTrue(stats_half["overflow_triggered"])
-    self.assertGreaterEqual(stats_half["overflow_rounds"], 1)
-    self.assertEqual(stats_half["tokens_dropped"], 0)
+    def _eval(ex):
+      def _fn(x_in, w_in, w_gu, w_out):
+        y = m3_moe.routed_experts_fused(x_in, w_in, idx_case, w_gu, w_out, executor=ex)
+        return jnp.sum((y - target) ** 2), y
 
-    for idx_case in (full_skew_indices, half_skew_indices):
+      return jax.jit(jax.value_and_grad(_fn, argnums=(0, 1, 2, 3), has_aux=True))(x, weights, w_gu_3d, w_dn)
 
-      def _eval(ex, idx_in=idx_case):
-        def _fn(x_in, w_in, w_gu, w_out):
-          y = m3_moe.routed_experts_fused(x_in, w_in, idx_in, w_gu, w_out, executor=ex)
-          return jnp.sum((y - target) ** 2), y
-
-        return jax.jit(jax.value_and_grad(_fn, argnums=(0, 1, 2, 3), has_aux=True))(x, weights, w_gu_3d, w_dn)
-
-      (_, ref_y), ref_grads = _eval(m3_moe.DENSE)
-      with jax.set_mesh(mesh):
-        for dbf in (0.0, 1.25, 1.5, 2.0, 3.0):
-          ex = m3_moe.MoEExecutor(
-              kind="tokamax",
-              batch="expert",
-              experts="expert",
-              mlp="tensor",
-              dropless_buffer_factor=dbf,
-          )
-          (_, got_y), got_grads = _eval(ex)
-          np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-4, atol=1e-4)
-          for g_got, g_ref in zip(got_grads, ref_grads):
-            np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+    (_, ref_y), ref_grads = _eval(m3_moe.DENSE)
+    with jax.set_mesh(mesh):
+      for dbf in (0.0, 1.25, 1.5, 2.0, 3.0):
+        ex = m3_moe.MoEExecutor(
+            kind="tokamax",
+            batch="expert",
+            experts="expert",
+            mlp="tensor",
+            dropless_buffer_factor=dbf,
+        )
+        (_, got_y), got_grads = _eval(ex)
+        np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-4, atol=1e-4)
+        for g_got, g_ref in zip(got_grads, ref_grads):
+          np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
 
   def test_float32_routing_weights_preserved_during_bfloat16_combine(self):
     if jax.device_count() < 4:
@@ -2960,15 +3267,20 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
         mlp="tensor",
         dropless_buffer_factor=0.0,
     )
+
+    def _jit_fused(ex):
+      # One compiled program per executor; eager dispatch compiles every primitive of the EP path separately.
+      return jax.jit(
+          lambda w_route: m3_moe.routed_experts_fused(x_bf16, w_route, indices, w_gu_bf16, w_dn_bf16, executor=ex)
+      )
+
     with jax.set_mesh(mesh):
+      # The dense reference stays eager: it is cheap, and its bf16 rounding is the baseline the tolerance is set for.
       out_dense = m3_moe.routed_experts_fused(x_bf16, w_f32, indices, w_gu_bf16, w_dn_bf16, executor=m3_moe.DENSE)
-      out_ep_unbounded = m3_moe.routed_experts_fused(
-          x_bf16, w_f32, indices, w_gu_bf16, w_dn_bf16, executor=ex_ep_unbounded
-      )
-      out_ep = m3_moe.routed_experts_fused(x_bf16, w_f32, indices, w_gu_bf16, w_dn_bf16, executor=ex_ep)
-      out_ep_bf16 = m3_moe.routed_experts_fused(
-          x_bf16, w_f32.astype(jnp.bfloat16).astype(jnp.float32), indices, w_gu_bf16, w_dn_bf16, executor=ex_ep
-      )
+      out_ep_unbounded = _jit_fused(ex_ep_unbounded)(w_f32)
+      fused_ep = _jit_fused(ex_ep)
+      out_ep = fused_ep(w_f32)
+      out_ep_bf16 = fused_ep(w_f32.astype(jnp.bfloat16).astype(jnp.float32))
     np.testing.assert_array_equal(np.asarray(out_ep), np.asarray(out_ep_unbounded))
     np.testing.assert_allclose(np.asarray(out_ep), np.asarray(out_dense), rtol=1e-2, atol=5e-3)
     self.assertFalse(np.array_equal(np.asarray(out_ep), np.asarray(out_ep_bf16)))
@@ -3074,7 +3386,7 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
         dropless_buffer_factor=1.3,
         use_ragged_sort=True,
     )
-    ref_out = m3_moe.routed_experts_fused(x, weights, indices, w_gu, wo, executor=m3_moe.DENSE)
+    ref_out = jax.jit(lambda *a: m3_moe.routed_experts_fused(*a, executor=m3_moe.DENSE))(x, weights, indices, w_gu, wo)
     with (
         mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True),
         mock.patch.object(pltpu, "is_tpu_device", return_value=True),
@@ -3086,7 +3398,8 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
         mock.patch.object(ragged_sort, "a2a_ragged_unsort", side_effect=fake_unsort),
         jax.set_mesh(mesh),
     ):
-      got_out = m3_moe.routed_experts_fused(x, weights, indices, w_gu, wo, executor=ex)
+      # Traced once under the mocks; the fakes record the static receive-buffer row count at trace time.
+      got_out = jax.jit(lambda *a: m3_moe.routed_experts_fused(*a, executor=ex))(x, weights, indices, w_gu, wo)
 
     stats_bf16 = m3_moe.compute_ep_overflow_stats(
         indices, num_experts=8, ep_size=4, dropless_buffer_factor=1.3, dtype=jnp.bfloat16
@@ -3096,7 +3409,14 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
     self.assertTrue(all(r == 8 for r in seen_sort_rows), msg=f"Expected aligned row count 8, got {seen_sort_rows}")
     np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=2e-2, atol=2e-2)
 
-  def test_active_overflow_explicit_tp_context_and_divergent_fsdp(self):
+  # The four overflow scenarios each compile their own EP programs, so they run as separate (parallelizable) cases.
+  @parameterized.named_parameters(
+      ("ep_tp", "ep_tp"),
+      ("explicit_mesh", "explicit"),
+      ("context", "context"),
+      ("divergent_fsdp", "divergent_fsdp"),
+  )
+  def test_active_overflow_explicit_tp_context_and_divergent_fsdp(self, scenario):
     """Verifies active overflow (any_overflow=True) across Explicit, TP, context>1, and divergent FSDP."""
     if jax.device_count() < 4:
       self.skipTest("Requires >= 4 JAX devices.")
@@ -3130,11 +3450,11 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
 
       return jax.jit(jax.value_and_grad(_fn, argnums=(0, 1, 2, 3), has_aux=True))(x, weights, w_gu_4d, wo)
 
-    (_, ref_sep), grads_ref_sep = _run_sep(m3_moe.DENSE, skew_idx)
-    (_, ref_fused), grads_ref_fused = _run_fused(m3_moe.DENSE, skew_idx)
+    def _assert_matches(got_out, got_grads, ref_out, ref_grads):
+      np.testing.assert_allclose(np.asarray(got_out), np.asarray(ref_out), rtol=1e-4, atol=1e-4)
+      for g_got, g_ref in zip(got_grads, ref_grads):
+        np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
 
-    # 1. ep=2, tp=2 with 4D gate_up_proj (both fused and unfused).
-    mesh_ep_tp = create_mesh(ici={"expert": 2, "tensor": 2}, devices=devs)
     ex_ep_tp = m3_moe.MoEExecutor(
         kind="tokamax",
         batch="expert",
@@ -3142,72 +3462,73 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
         mlp="tensor",
         dropless_buffer_factor=1.25,
     )
-    with jax.set_mesh(mesh_ep_tp):
-      (_, got_sep), grads_sep = _run_sep(ex_ep_tp, skew_idx)
-      (_, got_fused), grads_fused = _run_fused(ex_ep_tp, skew_idx)
-    np.testing.assert_allclose(np.asarray(got_sep), np.asarray(ref_sep), rtol=1e-4, atol=1e-4)
-    np.testing.assert_allclose(np.asarray(got_fused), np.asarray(ref_fused), rtol=1e-4, atol=1e-4)
-    for g_got, g_ref in zip(grads_sep, grads_ref_sep):
-      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
-    for g_got, g_ref in zip(grads_fused, grads_ref_fused):
-      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
 
-    # 2. AxisType.Explicit mesh with active overflow.
-    exp_mesh = jax.sharding.Mesh(
-        np.asarray(devs).reshape(2, 2),
-        ("expert", "tensor"),
-        axis_types=(AxisType.Explicit, AxisType.Explicit),
-    )
-    with jax.set_mesh(exp_mesh):
-      x_e = jax.device_put(x, NamedSharding(exp_mesh, P("expert", None, None)))
-      w_e = jax.device_put(weights, NamedSharding(exp_mesh, P("expert", None, None)))
-      i_e = jax.device_put(skew_idx, NamedSharding(exp_mesh, P("expert", None, None)))
-      gu_e = jax.device_put(w_gu_4d, NamedSharding(exp_mesh, P("expert", None, None, "tensor")))
-      dn_e = jax.device_put(wo, NamedSharding(exp_mesh, P("expert", "tensor", None)))
-      t_e = jax.device_put(target, NamedSharding(exp_mesh, P("expert", None, None)))
+    if scenario == "ep_tp":
+      # 1. ep=2, tp=2 with 4D gate_up_proj (both fused and unfused).
+      (_, ref_sep), grads_ref_sep = _run_sep(m3_moe.DENSE, skew_idx)
+      (_, ref_fused), grads_ref_fused = _run_fused(m3_moe.DENSE, skew_idx)
+      mesh_ep_tp = create_mesh(ici={"expert": 2, "tensor": 2}, devices=devs)
+      with jax.set_mesh(mesh_ep_tp):
+        (_, got_sep), grads_sep = _run_sep(ex_ep_tp, skew_idx)
+        (_, got_fused), grads_fused = _run_fused(ex_ep_tp, skew_idx)
+      _assert_matches(got_sep, grads_sep, ref_sep, grads_ref_sep)
+      _assert_matches(got_fused, grads_fused, ref_fused, grads_ref_fused)
 
-      def _exp_fn(x_in, w_in, gu_in, dn_in):
-        y = m3_moe.routed_experts_fused(x_in, w_in, i_e, gu_in, dn_in, executor=ex_ep_tp)
-        return jnp.sum((y - t_e) ** 2), y
-
-      (_, got_exp), grads_exp = jax.jit(jax.value_and_grad(_exp_fn, argnums=(0, 1, 2, 3), has_aux=True))(
-          x_e, w_e, gu_e, dn_e
+    elif scenario == "explicit":
+      # 2. AxisType.Explicit mesh with active overflow.
+      (_, ref_fused), grads_ref_fused = _run_fused(m3_moe.DENSE, skew_idx)
+      exp_mesh = jax.sharding.Mesh(
+          np.asarray(devs).reshape(2, 2),
+          ("expert", "tensor"),
+          axis_types=(AxisType.Explicit, AxisType.Explicit),
       )
-    np.testing.assert_allclose(np.asarray(got_exp), np.asarray(ref_fused), rtol=1e-4, atol=1e-4)
-    for g_got, g_ref in zip(grads_exp, grads_ref_fused):
-      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+      with jax.set_mesh(exp_mesh):
+        x_e = jax.device_put(x, NamedSharding(exp_mesh, P("expert", None, None)))
+        w_e = jax.device_put(weights, NamedSharding(exp_mesh, P("expert", None, None)))
+        i_e = jax.device_put(skew_idx, NamedSharding(exp_mesh, P("expert", None, None)))
+        gu_e = jax.device_put(w_gu_4d, NamedSharding(exp_mesh, P("expert", None, None, "tensor")))
+        dn_e = jax.device_put(wo, NamedSharding(exp_mesh, P("expert", "tensor", None)))
+        t_e = jax.device_put(target, NamedSharding(exp_mesh, P("expert", None, None)))
 
-    # 3. context=2, ep=2 with active overflow.
-    mesh_cp_ep = create_mesh(ici={"context": 2, "expert": 2}, devices=devs)
-    ex_cp_ep = m3_moe.MoEExecutor(
-        kind="tokamax",
-        batch="expert",
-        experts="expert",
-        length="context",
-        dropless_buffer_factor=1.25,
-    )
-    with jax.set_mesh(mesh_cp_ep):
-      (_, got_cp), grads_cp = _run_fused(ex_cp_ep, skew_idx)
-    np.testing.assert_allclose(np.asarray(got_cp), np.asarray(ref_fused), rtol=1e-4, atol=1e-4)
-    for g_got, g_ref in zip(grads_cp, grads_ref_fused):
-      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+        def _exp_fn(x_in, w_in, gu_in, dn_in):
+          y = m3_moe.routed_experts_fused(x_in, w_in, i_e, gu_in, dn_in, executor=ex_ep_tp)
+          return jnp.sum((y - t_e) ** 2), y
 
-    # 4. Divergent fsdp=2, ep=2 skew (group 0 overflows, group 1 balanced).
-    bal_g1 = jnp.broadcast_to(jnp.array([[[0, 4]]], dtype=jnp.int32), (2, 8, 2))
-    div_idx = jnp.concatenate([skew_idx[:2], bal_g1], axis=0)
-    (_, ref_div), grads_ref_div = _run_fused(m3_moe.DENSE, div_idx)
-    mesh_fsdp_ep = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devs)
-    ex_fsdp_ep = m3_moe.MoEExecutor(
-        kind="tokamax",
-        batch=("fsdp", "expert"),
-        experts="expert",
-        dropless_buffer_factor=1.25,
-    )
-    with jax.set_mesh(mesh_fsdp_ep):
-      (_, got_div), grads_div = _run_fused(ex_fsdp_ep, div_idx)
-    np.testing.assert_allclose(np.asarray(got_div), np.asarray(ref_div), rtol=1e-4, atol=1e-4)
-    for g_got, g_ref in zip(grads_div, grads_ref_div):
-      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+        (_, got_exp), grads_exp = jax.jit(jax.value_and_grad(_exp_fn, argnums=(0, 1, 2, 3), has_aux=True))(
+            x_e, w_e, gu_e, dn_e
+        )
+      _assert_matches(got_exp, grads_exp, ref_fused, grads_ref_fused)
+
+    elif scenario == "context":
+      # 3. context=2, ep=2 with active overflow.
+      (_, ref_fused), grads_ref_fused = _run_fused(m3_moe.DENSE, skew_idx)
+      mesh_cp_ep = create_mesh(ici={"context": 2, "expert": 2}, devices=devs)
+      ex_cp_ep = m3_moe.MoEExecutor(
+          kind="tokamax",
+          batch="expert",
+          experts="expert",
+          length="context",
+          dropless_buffer_factor=1.25,
+      )
+      with jax.set_mesh(mesh_cp_ep):
+        (_, got_cp), grads_cp = _run_fused(ex_cp_ep, skew_idx)
+      _assert_matches(got_cp, grads_cp, ref_fused, grads_ref_fused)
+
+    else:
+      # 4. Divergent fsdp=2, ep=2 skew (group 0 overflows, group 1 balanced).
+      bal_g1 = jnp.broadcast_to(jnp.array([[[0, 4]]], dtype=jnp.int32), (2, 8, 2))
+      div_idx = jnp.concatenate([skew_idx[:2], bal_g1], axis=0)
+      (_, ref_div), grads_ref_div = _run_fused(m3_moe.DENSE, div_idx)
+      mesh_fsdp_ep = create_mesh(ici={"fsdp": 2, "expert": 2}, devices=devs)
+      ex_fsdp_ep = m3_moe.MoEExecutor(
+          kind="tokamax",
+          batch=("fsdp", "expert"),
+          experts="expert",
+          dropless_buffer_factor=1.25,
+      )
+      with jax.set_mesh(mesh_fsdp_ep):
+        (_, got_div), grads_div = _run_fused(ex_fsdp_ep, div_idx)
+      _assert_matches(got_div, grads_div, ref_div, grads_ref_div)
 
 
 if __name__ == "__main__":

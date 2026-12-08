@@ -27,6 +27,7 @@ import re
 import sys
 import zlib
 
+from etils import epath
 import ml_collections
 
 import jax
@@ -120,8 +121,8 @@ class _FileInstruction:
 def _parse_arrayrecord_patterns(data_file_pattern, mixture_config_path=None):
   """Parses ArrayRecord dataset names, file patterns, and mixture weights."""
   if mixture_config_path:
-    with open(mixture_config_path, "r", encoding="utf-8") as f:
-      mixture_config = json.load(f)
+    # Use epath so gs:// paths work directly without a FUSE mount (e.g. Pathways colocated hosts).
+    mixture_config = json.loads(epath.Path(mixture_config_path).read_text(encoding="utf-8"))
     names = list(mixture_config.keys())
     patterns = [component["path"] for component in mixture_config.values()]
     weights = [float(component["weight"]) for component in mixture_config.values()]
@@ -506,6 +507,7 @@ def _mmap_pretrain_pipeline(
     text_column,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    is_eval: bool = False,
 ):
   """Pretrain pipeline for Megatron-compatible mmap / mmap_npy pre-tokenized formats."""
   # Match Megatron's EOD, position, and loss semantics.
@@ -539,7 +541,7 @@ def _mmap_pretrain_pipeline(
         )
     )
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
 
   mp_options = _make_mmap_multiprocessing_options(dataset, config, grain_worker_count, grain_per_worker_buffer_size)
 
@@ -576,14 +578,21 @@ def pretrain_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    is_eval: bool = False,
 ):
-  """Use grain pipeline to pre-process the dataset and return iterators for pretrain"""
+  """Use grain pipeline to pre-process the dataset and return iterators for pretrain
+
+  When `elastic` is True, leaves the output unbatched and without multiprocessing for grain's `ElasticIterator`.
+  """
   if config.grain_file_type in ("mmap", "mmap_npy"):
     assert len(data_columns) == 1, (
         f"grain_file_type={config.grain_file_type!r} requires exactly one pre-tokenized "
         f"text column, got {data_columns}"
     )
-    return _mmap_pretrain_pipeline(dataset, config, data_columns[0], grain_worker_count, grain_per_worker_buffer_size)
+    return _mmap_pretrain_pipeline(
+        dataset, config, data_columns[0], grain_worker_count, grain_per_worker_buffer_size, is_eval=is_eval
+    )
 
   is_offline = getattr(config, "is_offline_distillation", False)
 
@@ -612,13 +621,13 @@ def pretrain_preprocessing_pipeline(
   if is_offline:
     pipeline_columns.extend(["top_k_logits", "top_k_indices"])
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
   dataset = data_processing_utils.format_and_batch(
-      dataset, config, batch_size, pad_id, tuple(pipeline_columns), tokenizer_model
+      dataset, config, batch_size, pad_id, tuple(pipeline_columns), tokenizer_model, elastic=elastic
   )
 
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -630,6 +639,8 @@ def dpo_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    is_eval: bool = False,
 ):
   """Use grain to pre-process the dataset and return iterators for dpo fine-tuning"""
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, data_columns, tokenize)
@@ -648,8 +659,8 @@ def dpo_preprocessing_pipeline(
       )
   )
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
-  if config.grain_use_elastic_iterator:
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
+  if elastic:
     # ElasticIterator batches internally, so return the pre-batch dataset.
     pass
   else:
@@ -657,7 +668,7 @@ def dpo_preprocessing_pipeline(
     dataset = dataset.batch(batch_size, batch_fn=batch_fn)
 
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -710,6 +721,8 @@ def sft_preprocessing_pipeline(
     tokenize,
     grain_worker_count,
     grain_per_worker_buffer_size,
+    elastic: bool = False,
+    is_eval: bool = False,
 ):
   """Use grain pipeline to pre-process the dataset and return iterators for sft fine-tuning"""
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, data_columns, tokenize)
@@ -757,14 +770,22 @@ def sft_preprocessing_pipeline(
   )
   data_columns = ("inputs", "targets")
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
   dataset = data_processing_utils.format_and_batch(
-      dataset, config, batch_size, pad_id, data_columns, base_tokenizer_model
+      dataset, config, batch_size, pad_id, data_columns, base_tokenizer_model, elastic=elastic
   )
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
+
+
+def _sft_media_columns(config, image_column, audio_column):
+  """Resolves `(image_column, audio_column)` for multimodal SFT based on the model's towers."""
+  has_vision = mm_processor._get_vision_block(config) is not None  # pylint: disable=protected-access
+  resolved_image = image_column if has_vision else None
+  resolved_audio = audio_column if config.use_audio and not has_vision else None
+  return resolved_image, resolved_audio
 
 
 def vision_sft_preprocessing_pipeline(
@@ -772,12 +793,15 @@ def vision_sft_preprocessing_pipeline(
     config,
     data_columns,
     image_column=None,
+    audio_column=None,
     tokenize: bool = True,
     grain_worker_count: int = 0,
     grain_per_worker_buffer_size: int = 1,
+    elastic: bool = False,
+    is_eval: bool = False,
 ):
   """Use grain pipeline to pre-process dataset and return iterators for multimodal SFT fine-tuning."""
-  if config.grain_use_elastic_iterator:
+  if elastic:
     raise ValueError(
         "ElasticIterator is not supported yet for multimodal SFT because post-batch "
         "transformations (like folding images) cannot be easily applied to the iterator."
@@ -785,28 +809,40 @@ def vision_sft_preprocessing_pipeline(
   assert len(data_columns) == 2, f"Need two data_columns for query and response, received {data_columns=}"
   text_columns = list(data_columns)
 
-  if image_column is None:
+  if image_column is None and audio_column is None:
     image_column = getattr(config, "train_image_column", "image")
 
-  if isinstance(image_column, (list, tuple)):
-    columns_to_parse = text_columns + list(image_column)
-  else:
-    columns_to_parse = text_columns + [image_column]
+  if config.default_prompt and config.grain_file_type not in ("arrayrecord", "tfrecord"):
+    dataset = dataset.map(
+        input_pipeline_utils.AddDefaultPromptIfMissing(
+            prompt_column=text_columns[0],
+            default_prompt=config.default_prompt,
+        )
+    )
+
+  columns_to_parse = list(text_columns)
+  if image_column:
+    columns_to_parse += list(image_column) if isinstance(image_column, (list, tuple)) else [image_column]
+  if audio_column:
+    columns_to_parse.append(audio_column)
 
   dataset = data_processing_utils.parse_and_keep_features(dataset, config, columns_to_parse, tokenize=tokenize)
 
   # If multiple image columns are provided, merge them into a single 'images' column.
-  if isinstance(image_column, (list, tuple)):
-    dataset = dataset.map(
-        functools.partial(
-            input_pipeline_utils.merge_image_columns,
-            image_columns=list(image_column),
-            max_num_images_per_example=config.max_num_images_per_example,
-        )
-    )
-    image_column = "images"
-  elif image_column != "images":
-    dataset = dataset.map(input_pipeline_utils.Rekey({"images": image_column}))
+  if image_column:
+    if isinstance(image_column, (list, tuple)):
+      dataset = dataset.map(
+          functools.partial(
+              input_pipeline_utils.merge_image_columns,
+              image_columns=list(image_column),
+              max_num_images_per_example=config.max_num_images_per_example,
+          )
+      )
+      image_column = "images"
+    elif image_column != "images":
+      dataset = dataset.map(input_pipeline_utils.Rekey({"images": image_column}))
+  if audio_column and audio_column != "audios":
+    dataset = dataset.map(input_pipeline_utils.Rekey({"audios": audio_column}))
 
   dataset = dataset.map(
       functools.partial(
@@ -814,6 +850,7 @@ def vision_sft_preprocessing_pipeline(
           column=text_columns[0],
           image_placeholder=config.image_placeholder,
           model_name=config.model_name,
+          audio_placeholder=config.audio_placeholder,
       )
   )
   dataset = dataset.map(
@@ -824,13 +861,21 @@ def vision_sft_preprocessing_pipeline(
       )
   )
 
-  dataset = dataset.map(
-      functools.partial(
-          input_pipeline_utils.pre_process_image_sft,
-          image_column="images",
-          config=config,
-      )
-  )
+  if image_column:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.pre_process_image_sft,
+            image_column="images",
+            config=config,
+        )
+    )
+  if audio_column:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.pre_process_audio_sft,
+            config=config,
+        )
+    )
 
   # In multimodal SFT, prompt and response reformatting steps already handle special tokens (BOS/EOS).
   # Therefore, we explicitly disable add_bos and add_eos in the tokenizer to avoid duplicate tokens.
@@ -849,13 +894,16 @@ def vision_sft_preprocessing_pipeline(
         )
     )
 
-  dataset = dataset.map(
-      functools.partial(
-          input_pipeline_utils.prepare_text_for_image_fusion,
-          column_name=text_columns[0],
-          config=config,
-      )
-  )
+  media_columns = tuple(col for col, enabled in (("images", image_column), ("audios", audio_column)) if enabled)
+  for media_column in media_columns:
+    dataset = dataset.map(
+        functools.partial(
+            input_pipeline_utils.prepare_text_for_image_fusion,
+            column_name=text_columns[0],
+            config=config,
+            media_column=media_column,
+        )
+    )
 
   dataset = dataset.map(
       input_pipeline_utils.SFTPromptMaskingVision(
@@ -863,6 +911,7 @@ def vision_sft_preprocessing_pipeline(
           response_column=text_columns[1],
           max_target_length=config.max_target_length,
           pad_id=pad_id,
+          media_columns=media_columns,
       )
   )
 
@@ -875,14 +924,18 @@ def vision_sft_preprocessing_pipeline(
       )
   )
 
-  dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
+  if image_column:
+    dataset = dataset.map(input_pipeline_utils.ExtractImagesAndMasks())
+  if audio_column:
+    dataset = dataset.map(input_pipeline_utils.ExtractAudios())
 
-  batch_size = data_processing_utils.get_local_batch_size(config)
-  if config.use_tunix_gradient_accumulation:
+  batch_size = data_processing_utils.get_local_batch_size(config, is_eval=is_eval)
+  if not is_eval and config.use_tunix_gradient_accumulation:
     batch_size = batch_size // config.gradient_accumulation_steps
 
   dataset = dataset.batch(batch_size, drop_remainder=True)
-  dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name))
+  if image_column:
+    dataset = dataset.map(input_pipeline_utils.FoldImagesIntoBatch(model_name=config.model_name, config=config))
   if config.use_mrope:
     dataset = dataset.map(
         input_pipeline_utils.ComputeQwen3OmniPositions(
@@ -900,7 +953,7 @@ def vision_sft_preprocessing_pipeline(
 
   dataset = dataset.map(input_pipeline_utils.ShiftData(ignored_ids=[pad_id], axis=1))
   dataset = data_processing_utils.apply_multiprocessing_and_prefetch(
-      dataset, config, grain_worker_count, grain_per_worker_buffer_size
+      dataset, config, grain_worker_count, grain_per_worker_buffer_size, elastic=elastic
   )
   return dataset
 
@@ -1070,9 +1123,12 @@ def make_grain_train_iterator(
       "tokenize": config.tokenize_train_data,
       "grain_worker_count": config.grain_worker_count,
       "grain_per_worker_buffer_size": config.grain_per_worker_buffer_size,
+      "elastic": config.grain_use_elastic_iterator,
   }
   if config.use_sft and config.use_multimodal:
-    preprocessing_fn_kwargs["image_column"] = config.train_image_column
+    image_col, audio_col = _sft_media_columns(config, config.train_image_column, config.train_audio_column)
+    preprocessing_fn_kwargs["image_column"] = image_col
+    preprocessing_fn_kwargs["audio_column"] = audio_col
 
   preprocessing_fn = functools.partial(
       pipeline_fn,
@@ -1231,9 +1287,15 @@ def make_grain_eval_iterator(
       "tokenize": config.tokenize_eval_data,
       "grain_worker_count": config.grain_worker_count_eval,
       "grain_per_worker_buffer_size": config.grain_per_worker_buffer_size_eval,
+      # The eval pipeline is not wrapped in an ElasticIterator, so it batches and prefetches itself.
+      "elastic": False,
+      "is_eval": True,
   }
   if config.use_sft and config.use_multimodal:
-    eval_preprocessing_fn_kwargs["image_column"] = config.eval_image_column
+    image_col, audio_col = _sft_media_columns(config, config.eval_image_column, config.eval_audio_column)
+    eval_preprocessing_fn_kwargs["image_column"] = image_col
+    eval_preprocessing_fn_kwargs["audio_column"] = audio_col
+    eval_preprocessing_fn_kwargs["is_eval"] = True
 
   preprocessing_fn = functools.partial(
       pipeline_fn,

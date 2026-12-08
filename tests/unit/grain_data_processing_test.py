@@ -898,6 +898,50 @@ class GrainArrayRecordProcessingWithMixtureConfigTest(_GrainArrayRecordSetup, Gr
     cls.config = cls._make_config(grain_train_mixture_config_path=cls.mixture_config_path)
 
 
+class GrainElasticEvalBatchingTest(_GrainArrayRecordSetup, unittest.TestCase):
+  """With the elastic train iterator on, the eval iterator, which is not elastic, still yields batches."""
+
+  def test_eval_iterator_is_batched_with_elastic_train_iterator(self):
+    config = self._make_config(
+        grain_use_elastic_iterator=True,
+        packing=False,
+        eval_interval=1,
+        eval_steps=1,
+        grain_eval_files=self.config.grain_train_files,
+        grain_worker_count_eval=0,
+    )
+    eval_iter = grain_data_processing.make_grain_eval_iterator(config, self.mesh, self.process_indices)
+    self.addCleanup(eval_iter.close)
+    batch = next(eval_iter)
+    expected_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
+    self.assertEqual({k: v.shape for k, v in batch.items()}, {k: expected_shape for k in batch})
+
+  def test_eval_iterator_uses_int_eval_batch_size_after_constant_batch_resize(self):
+    """After a constant-batch resize raises per_device_batch_size (as float), eval still batches with eval size."""
+    live_devices = list(self.mesh.devices.flat)
+    config = self._make_config(
+        enable_single_controller=True,
+        elastic_enabled=True,
+        elastic_global_batch_size_mode="constant_padded",
+        per_device_batch_size=2.0,
+        eval_per_device_batch_size=1.0,
+        grain_use_elastic_iterator=True,
+        packing=False,
+        eval_interval=1,
+        eval_steps=1,
+        grain_eval_files=self.config.grain_train_files,
+        grain_worker_count_eval=0,
+    )
+    self.assertIsInstance(config.per_device_batch_size, float)
+    self.assertEqual(config.global_batch_size_to_load_eval, len(live_devices))
+    with mock.patch.object(elastic_utils, "live_devices", return_value=live_devices):
+      eval_iter = grain_data_processing.make_grain_eval_iterator(config, self.mesh, self.process_indices)
+    self.addCleanup(eval_iter.close)
+    batch = next(eval_iter)
+    expected_shape = (config.global_batch_size_to_load_eval, config.max_target_length)
+    self.assertEqual({k: v.shape for k, v in batch.items()}, {k: expected_shape for k in batch})
+
+
 # TODO(aireenmei): Migrate this test to XLML
 @pytest.mark.skip(reason="Flaky test")
 class GrainArrayRecordAutoTuneTest(_GrainArrayRecordSetup, GrainBaseProcessingTest, unittest.TestCase):
@@ -1482,6 +1526,14 @@ class GrainMixtureReadOptionsBudgetTest(parameterized.TestCase):
     for bad in ("a,0;b,1", "a,-0.1;b,1.1"):
       with self.assertRaisesRegex(ValueError, "must be > 0"):
         grain_data_processing._parse_arrayrecord_patterns(bad)  # pylint: disable=protected-access
+
+  def test_reads_gs_mixture_config_from_cloud_storage(self):
+    # pylint: disable=protected-access
+    raw = json.dumps({"a": {"path": "gs://b/a*", "weight": 0.25}, "b": {"path": "gs://b/b*", "weight": 0.75}})
+    with mock.patch.object(grain_data_processing.epath.Path, "read_text", autospec=True, return_value=raw) as read_text:
+      parsed = grain_data_processing._parse_arrayrecord_patterns("", "gs://b/mix.json")
+      read_text.assert_called_once_with(grain_data_processing.epath.Path("gs://b/mix.json"), encoding="utf-8")
+      self.assertEqual(parsed, (["a", "b"], ["gs://b/a*", "gs://b/b*"], [0.25, 0.75]))
 
 
 if __name__ == "__main__":
