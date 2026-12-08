@@ -250,7 +250,8 @@ def scan_layers(layers: nnx.Sequential, *, param_scan_axis: int) -> nnx.Module:
   become an `nnx.Sequential` of `ScannedLayers`, one per run.
   """
   prior_remat = getattr(layers, "remat", None)
-  runs = _identical_runs(list(layers))
+  # `.layers` rather than iterating the container: `nnx.Sequential` is only iterable from Flax 0.12.12.
+  runs = _identical_runs(list(layers.layers))
   scanned = []
   for run in runs:
     if isinstance(run[0], ScannedLayers):
@@ -298,3 +299,81 @@ def maybe_apply_scan(model: nnx.Module, config) -> nnx.Module:
   if not config.scan_layers:
     return model
   return apply_scan(model, param_scan_axis=config.param_scan_axis)
+
+
+def _unstack_container(container: ScannedLayers) -> list[dict]:
+  """Splits a scanned container's stacked state into one pure dict of arrays per layer."""
+  axis = container._param_scan_axis  # pylint: disable=protected-access
+  state = nnx.state(container)
+  per_layer = []
+  for index in range(container.num_layers):
+    sliced = jax.tree.map(
+        lambda v, index=index: jnp.take(v[...], index, axis=_stack_axis(v, axis, stacked=True)),
+        state,
+        is_leaf=_is_variable,
+    )
+    per_layer.append(nnx.to_pure_dict(sliced))
+  return per_layer
+
+
+def _set_path(tree: dict, path: tuple, value: Any) -> None:
+  for key in path[:-1]:
+    tree = tree[key]
+  tree[path[-1]] = value
+
+
+def unscan(model: nnx.Module, unscanned: nnx.Module) -> nnx.Module:
+  """Moves the state of a scanned `model` into `unscanned`, its unscanned twin; returns `unscanned`.
+
+  The inverse of `apply_scan` for drivers that run layers one by one, such as
+  vLLM serving, where every layer reads and writes its own KV cache: a scanned
+  checkpoint is restored into the scanned model, then unstacked once here
+  rather than sliced out of the stack on every step.
+
+  `unscanned` is the same model built without the scan transform; an abstract
+  one (`nnx.eval_shape`) is enough, and costs no memory. Each `ScannedLayers`
+  in `model` must sit where `unscanned` has an `nnx.Sequential`, either
+  replacing it (one run of identical layers) or as one of the runs inside it.
+  Arrays are placed with the sharding `unscanned` declares for them.
+
+  Raises:
+    ValueError: If the two models' layer stacks do not line up.
+  """
+  containers = [(path, node) for path, node in nnx.iter_graph(model) if isinstance(node, ScannedLayers)]
+  new_state = nnx.to_pure_dict(nnx.state(model))
+  offsets: dict[tuple, int] = {}
+  for path, container in containers:
+    # A run inside an `nnx.Sequential` of runs lives at `<stack>/layers/<run>`; a lone run replaces the stack.
+    in_runs = len(path) >= 2 and path[-2] == "layers" and isinstance(path[-1], int)
+    stack_path = path[:-2] if in_runs else path
+    start = offsets.get(stack_path, 0)
+    if start == 0:
+      _set_path(new_state, stack_path, {"layers": {}})
+    layers = new_state
+    for key in stack_path:
+      layers = layers[key]
+    for index, layer_state in enumerate(_unstack_container(container)):
+      layers["layers"][start + index] = layer_state
+    offsets[stack_path] = start + container.num_layers
+
+  target = nnx.to_pure_dict(nnx.state(unscanned))
+
+  def _place(path, value, like):
+    if isinstance(like, dict):
+      if not isinstance(value, dict) or set(value) != set(like):
+        got = sorted(map(str, value)) if isinstance(value, dict) else type(value).__name__
+        raise ValueError(
+            f"Cannot unscan: state at {'/'.join(map(str, path)) or '<root>'} is {got}, but the unscanned model "
+            f"has {sorted(map(str, like))}."
+        )
+      return {key: _place(path + (key,), value[key], like[key]) for key in like}
+    if tuple(value.shape) != tuple(like.shape):
+      raise ValueError(
+          f"Cannot unscan: {'/'.join(map(str, path))} has shape {tuple(value.shape)}, but the unscanned model "
+          f"expects {tuple(like.shape)}."
+      )
+    sharding = getattr(like, "sharding", None)
+    return jax.device_put(value, sharding) if isinstance(sharding, NamedSharding) else value
+
+  nnx.update(unscanned, _place((), new_state, target))
+  return unscanned
