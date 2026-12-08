@@ -397,6 +397,78 @@ def _check_no_collective_permute_and_mla_lora(cfg_rs):
       )
   )
 
+  # DeepSeek-V4/V4.1 o_b_proj (DenseGeneral, ('o_lora_up_proj', 'embed_attn')) and o_a_proj (DeepSeekV4GroupedLinear,
+  # ('o_groups', 'q_heads', 'o_lora_up_proj')) both route weight gradients via embed_grad with zero collective-permute.
+  to_ob = sharding_utils.logical_to_mesh_axes(("o_lora_up_proj", "embed_attn"), mesh8, rules=cfg_rs.logical_axis_rules)
+  to_oa = sharding_utils.logical_to_mesh_axes(
+      ("o_groups", "q_heads", "o_lora_up_proj"), mesh8, rules=cfg_rs.logical_axis_rules
+  )
+  mla_ok &= tuple(to_ob) == (("fsdp", "expert"), None) and tuple(to_oa) == (None, None, ("fsdp", "expert"))
+  with nn_partitioning.axis_rules(cfg_rs.logical_axis_rules), jax.set_mesh(mesh8):
+    ob = linears.DenseGeneral(
+        in_features_shape=64,
+        out_features_shape=32,
+        kernel_axes=("o_lora_up_proj", "embed_attn"),
+        dtype=jnp.float32,
+        rngs=nnx.Rngs(1),
+    )
+    ob_gdef, ob_params = nnx.split(ob)
+
+    def ob_loss(p):
+      return jnp.sum(nnx.merge(ob_gdef, p)(x_wqa) ** 2)
+
+    low_ob_rs = jax.jit(jax.value_and_grad(ob_loss)).lower(ob_params)
+    comp_ob_rs = low_ob_rs.compile()
+    loss_ob_rs, grads_ob_rs = comp_ob_rs(ob_params)
+  with nn_partitioning.axis_rules(ar_rules), jax.set_mesh(mesh8):
+    loss_ob_ar, grads_ob_ar = jax.jit(jax.value_and_grad(ob_loss))(ob_params)
+  mla_ok &= (
+      "stablehlo.optimization_barrier" in low_ob_rs.as_text()
+      and "collective-permute" not in comp_ob_rs.as_text()
+      and np.allclose(np.asarray(loss_ob_rs), np.asarray(loss_ob_ar), rtol=1e-5, atol=1e-6)
+      and np.allclose(
+          np.asarray(grads_ob_rs["kernel"][...]),
+          np.asarray(grads_ob_ar["kernel"][...]),
+          rtol=1e-5,
+          atol=1e-6,
+      )
+  )
+
+  x_oa = jax.device_put(
+      jnp.arange(4 * 8 * 2 * 16, dtype=jnp.float32).reshape(4, 8, 2, 16) * 1e-3,
+      jax.sharding.NamedSharding(mesh8, jax.sharding.PartitionSpec(("fsdp", "expert"), "context", None, None)),
+  )
+  with nn_partitioning.axis_rules(cfg_rs.logical_axis_rules), jax.set_mesh(mesh8):
+    oa = linears.DeepSeekV4GroupedLinear(
+        in_features_per_group=16,
+        out_features=32,
+        n_groups=2,
+        kernel_axes=("o_groups", "q_heads", "o_lora_up_proj"),
+        dtype=jnp.float32,
+        rngs=nnx.Rngs(2),
+    )
+    oa_gdef, oa_params = nnx.split(oa)
+
+    def oa_loss(p):
+      return jnp.sum(nnx.merge(oa_gdef, p)(x_oa) ** 2)
+
+    low_oa_rs = jax.jit(jax.value_and_grad(oa_loss)).lower(oa_params)
+    comp_oa_rs = low_oa_rs.compile()
+    loss_oa_rs, grads_oa_rs = comp_oa_rs(oa_params)
+  with nn_partitioning.axis_rules(ar_rules), jax.set_mesh(mesh8):
+    loss_oa_ar, grads_oa_ar = jax.jit(jax.value_and_grad(oa_loss))(oa_params)
+  mla_ok &= (
+      "stablehlo.optimization_barrier" in low_oa_rs.as_text()
+      and "collective-permute" not in comp_oa_rs.as_text()
+      and np.allclose(np.asarray(loss_oa_rs), np.asarray(loss_oa_ar), rtol=1e-5, atol=1e-6)
+      and np.allclose(
+          np.asarray(grads_oa_rs["kernel"][...]),
+          np.asarray(grads_oa_ar["kernel"][...]),
+          rtol=1e-5,
+          atol=1e-6,
+      )
+  )
+
   return perm_absent, perm_ctrl_present, mla_ok
 
 
