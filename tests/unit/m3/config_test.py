@@ -94,7 +94,6 @@ class YamlLoadingTest(unittest.TestCase):
           "model.yml",
           {
               "defaults": ["base", {"scheduler": "unipc"}, "_self_"],
-              "hydra": {"run": {"dir": "."}},
               "b": 2,
               "shared": "model",
           },
@@ -128,48 +127,58 @@ class YamlLoadingTest(unittest.TestCase):
 
 
 class ProcessConfigTest(unittest.TestCase):
-  """`process_config` post-processing."""
+  """`process_config` post-processing on nested config dicts."""
 
   def test_derived_fields(self):
     cfg = config_lib.process_config(
         {
-            "run_name": "r",
-            "base_output_directory": "gs://bucket/out",
-            "logical_axis_rules": [["batch", ["data", "fsdp"]], ["embed", "fsdp"]],
-            "weights_dtype": "float32",
-            "activations_dtype": "bfloat16",
-            "per_device_batch_size": 2,
+            "checkpoint": {"run_name": "r", "base_output_directory": "gs://bucket/out"},
+            "device": {"logical_axis_rules": [["batch", ["data", "fsdp"]], ["embed", "fsdp"]]},
+            "transformer": {"weights_dtype": "float32", "activations_dtype": "bfloat16"},
+            "trainer": {"per_device_batch_size": 2},
         },
         unittest=True,
     )
     self.assertIsInstance(cfg, config_lib.BaseConfig)
     self.assertNotIsInstance(cfg, DiffusionConfig)
-    self.assertEqual(cfg.tensorboard_dir, "gs://bucket/out/r/tensorboard/")
-    self.assertEqual(cfg.checkpoint_dir, "gs://bucket/out/r/checkpoints/")
-    self.assertEqual(cfg.metrics_dir, "gs://bucket/out/r/metrics/")
-    self.assertEqual(cfg.logical_axis_rules, (("batch", ("data", "fsdp")), ("embed", "fsdp")))
-    self.assertEqual(cfg.weights_dtype, jnp.float32)
-    self.assertEqual(cfg.activations_dtype, jnp.bfloat16)
+    self.assertEqual(cfg.checkpoint.tensorboard_dir, "gs://bucket/out/r/tensorboard/")
+    self.assertEqual(cfg.checkpoint.checkpoint_dir, "gs://bucket/out/r/checkpoints/")
+    self.assertEqual(cfg.checkpoint.metrics_dir, "gs://bucket/out/r/metrics/")
+    self.assertEqual(cfg.device.logical_axis_rules, (("batch", ("data", "fsdp")), ("embed", "fsdp")))
+    self.assertEqual(cfg.transformer.weights_dtype, jnp.float32)
+    self.assertEqual(cfg.transformer.activations_dtype, jnp.bfloat16)
     num_devices = len(jax.devices())
-    self.assertEqual(cfg.global_batch_size_to_train_on, 2 * num_devices)
-    self.assertEqual(cfg.global_batch_size_to_load, 2 * num_devices)
+    self.assertEqual(cfg.trainer.global_batch_size_to_train_on, 2 * num_devices)
+    self.assertEqual(cfg.trainer.global_batch_size_to_load, 2 * num_devices)
 
   def test_fractional_per_device_batch_loads_one_per_device(self):
-    cfg = config_lib.process_config({"run_name": "r", "per_device_batch_size": 0.125}, unittest=True)
-    self.assertEqual(cfg.global_batch_size_to_load, len(jax.devices()))
-    self.assertEqual(cfg.total_train_batch_size, len(jax.devices()))
+    cfg = config_lib.process_config(
+        {"checkpoint": {"run_name": "r"}, "trainer": {"per_device_batch_size": 0.125}},
+        unittest=True,
+    )
+    self.assertEqual(cfg.trainer.global_batch_size_to_load, len(jax.devices()))
+    self.assertEqual(cfg.trainer.total_train_batch_size, len(jax.devices()))
 
   def test_default_run_name_and_empty_dirs(self):
     with mock.patch.dict(os.environ, {"JOBSET_NAME": "jobset-1"}):
       cfg = config_lib.process_config({}, unittest=True)
-    self.assertEqual(cfg.run_name, "jobset-1")
-    self.assertEqual((cfg.tensorboard_dir, cfg.checkpoint_dir, cfg.metrics_dir), ("", "", ""))
+    self.assertEqual(cfg.checkpoint.run_name, "jobset-1")
+    self.assertEqual(
+        (cfg.checkpoint.tensorboard_dir, cfg.checkpoint.checkpoint_dir, cfg.checkpoint.metrics_dir),
+        ("", "", ""),
+    )
 
   def test_cli_overrides_and_kwargs_win(self):
-    cfg = config_lib.process_config({"run_name": "r", "seed": 0}, cli_overrides={"seed": 1}, unittest=True, num_frames=9)
-    self.assertEqual(cfg.seed, 1)
-    self.assertIsInstance(cfg, DiffusionConfig)  # `num_frames` marks a diffusion config
-    self.assertEqual(cfg.num_frames, 9)
+    cfg = config_lib.process_config(
+        {"checkpoint": {"run_name": "r"}, "trainer": {"seed": 0, "optimizer": {"adam_b1": 0.9}}},
+        cli_overrides={"trainer.seed": 1, "trainer.optimizer.adam_b1": 0.5},
+        unittest=True,
+        pipeline={"num_frames": 9},
+    )
+    self.assertEqual(cfg.trainer.seed, 1)
+    self.assertEqual(cfg.trainer.optimizer.adam_b1, 0.5)
+    self.assertIsInstance(cfg, DiffusionConfig)
+    self.assertEqual(cfg.pipeline.num_frames, 9)
 
   def test_distributed_init_runs_before_first_device_query(self):
     """#5418 A3: `jax.distributed.initialize()` must come before anything initializes the backends."""
@@ -181,7 +190,7 @@ class ProcessConfigTest(unittest.TestCase):
         ),
         mock.patch.object(config_lib.jax, "devices", side_effect=lambda *a: calls.append("devices") or real_devices()),
     ):
-      config_lib.process_config({"run_name": "r"})
+      config_lib.process_config({"checkpoint": {"run_name": "r"}})
     self.assertEqual(calls[0], "init")
     self.assertIn("devices", calls)
 
@@ -220,16 +229,31 @@ class DistributedInitTest(unittest.TestCase):
 
 
 class BaseConfigTest(unittest.TestCase):
-  """Attribute / dict access routed through the sub-configs."""
+  """Attribute / dict access routed through the nested sub-configs with zero duplication."""
 
   def setUp(self):
     super().setUp()
-    self.cfg = config_lib.BaseConfig.from_dict({"learning_rate": 1e-4, "ici_fsdp_parallelism": 8, "my_extra": "x"})
+    self.cfg = config_lib.BaseConfig.from_dict(
+        {
+            "trainer": {"learning_rate": 1e-4, "optimizer": {"adam_b1": 0.85}},
+            "device": {"ici_fsdp_parallelism": 8},
+            "my_extra": "x",
+        }
+    )
 
-  def test_lookup(self):
-    self.assertEqual(self.cfg.learning_rate, 1e-4)  # TrainerConfig field
-    self.assertEqual(self.cfg.ici_fsdp_parallelism, 8)  # DeviceConfig field
-    self.assertEqual(self.cfg.my_extra, "x")  # extra field
+  def test_lookup_and_no_duplication(self):
+    self.assertEqual(self.cfg.trainer.learning_rate, 1e-4)
+    self.assertEqual(self.cfg.learning_rate, 1e-4)
+    self.assertEqual(self.cfg.trainer.optimizer.adam_b1, 0.85)
+    self.assertEqual(self.cfg.adam_b1, 0.85)
+    self.assertEqual(self.cfg.device.ici_fsdp_parallelism, 8)
+    self.assertEqual(self.cfg.ici_fsdp_parallelism, 8)
+    self.assertEqual(self.cfg.my_extra, "x")
+    # Zero key duplication across sub-configs.
+    self.assertFalse(self.cfg.device.__pydantic_extra__)
+    self.assertFalse(self.cfg.trainer.__pydantic_extra__)
+    self.assertFalse(self.cfg.trainer.optimizer.__pydantic_extra__)
+    self.assertEqual(self.cfg.__pydantic_extra__, {"my_extra": "x"})
     self.assertEqual(self.cfg["learning_rate"], 1e-4)
     self.assertEqual(self.cfg.get("missing", 7), 7)
     self.assertIn("ici_fsdp_parallelism", self.cfg)
@@ -240,18 +264,19 @@ class BaseConfigTest(unittest.TestCase):
       _ = self.cfg["missing"]
 
   def test_setattr_is_visible_to_reads(self):
-    """Reads after writes see the new value (`sample.py` toggles `enable_profiler`, the trainer sets
-    `tensorboard_dir`); `from_dict` keeps a copy of each raw key in every sub-config and at the top level."""
     cfg = config_lib.BaseConfig.from_dict(
-        {"learning_rate": 1e-4, "enable_profiler": True, "tensorboard_dir": "gs://a/tb/"}
+        {
+            "trainer": {"learning_rate": 1e-4, "enable_profiler": True},
+            "checkpoint": {"tensorboard_dir": "gs://a/tb/"},
+        }
     )
-    cfg.learning_rate = 3e-4  # TrainerConfig field
-    cfg.enable_profiler = False  # extra key
-    cfg.tensorboard_dir = "gs://b/tb/"  # CheckpointConfig field
+    cfg.learning_rate = 3e-4
+    cfg.enable_profiler = False
+    cfg.tensorboard_dir = "gs://b/tb/"
     cfg["new_key"] = 5
     self.assertEqual(cfg.learning_rate, 3e-4)
     self.assertEqual(cfg.trainer.learning_rate, 3e-4)
-    self.assertFalse(cfg.enable_profiler)
+    self.assertFalse(cfg.trainer.enable_profiler)
     self.assertEqual(cfg.tensorboard_dir, "gs://b/tb/")
     self.assertEqual(cfg.checkpoint.tensorboard_dir, "gs://b/tb/")
     self.assertEqual(cfg.new_key, 5)
@@ -259,15 +284,18 @@ class BaseConfigTest(unittest.TestCase):
     self.assertEqual((keys["learning_rate"], keys["enable_profiler"], keys["new_key"]), (3e-4, False, 5))
 
   def test_diffusion_config_setattr(self):
-    cfg = config_lib.process_config({"run_name": "r", "num_frames": 81, "enable_profiler": True}, unittest=True)
+    cfg = config_lib.process_config(
+        {"checkpoint": {"run_name": "r"}, "pipeline": {"num_frames": 81}, "trainer": {"enable_profiler": True}},
+        unittest=True,
+    )
     cfg.enable_profiler = False
     cfg.num_frames = 17
-    self.assertFalse(cfg.enable_profiler)
-    self.assertEqual(cfg.num_frames, 17)
+    self.assertFalse(cfg.trainer.enable_profiler)
+    self.assertEqual(cfg.pipeline.num_frames, 17)
 
 
 class InitializeTest(unittest.TestCase):
-  """End to end: a Wan-style YAML (written to a temp dir, so the test does not depend on a model PR) + overrides."""
+  """End to end: nested Wan-style YAMLs + dotted overrides + deep-merged defaults."""
 
   def test_yaml_and_overrides(self):
     with tempfile.TemporaryDirectory() as d:
@@ -275,26 +303,63 @@ class InitializeTest(unittest.TestCase):
           d,
           "wan.yml",
           {
-              "pretrained_model_name_or_path": "Wan-AI/Wan2.1-T2V-14B-Diffusers",
-              "model_name": "wan2.1",
-              "wan_transformer_pretrained_model_name_or_path": "${pretrained_model_name_or_path}",
-              "num_frames": 81,
-              "attention": "dot_product",
-              "logical_axis_rules": [["batch", ["data", "fsdp"]], ["heads", "tensor"]],
-              "text_encoder_logical_axis_rules": [["heads", ["data", "fsdp", "context", "tensor"]], ["embed", None]],
+              "pipeline": {
+                  "pretrained_model_name_or_path": "Wan-AI/Wan2.1-T2V-14B-Diffusers",
+                  "model_name": "wan2.1",
+                  "num_frames": 81,
+              },
+              "transformer": {
+                  "wan_transformer_pretrained_model_name_or_path": "${pipeline.pretrained_model_name_or_path}",
+                  "attention": "dot_product",
+              },
+              "device": {
+                  "logical_axis_rules": [["batch", ["data", "fsdp"]], ["heads", "tensor"]],
+              },
+              "text_encoder": {
+                  "text_encoder_logical_axis_rules": [["heads", ["data", "fsdp", "context", "tensor"]], ["embed", None]],
+              },
           },
       )
-      cfg = config_lib.initialize(["prog", path, "num_frames=17", "attention=flash", "run_name=t"], unittest=True)
+      cfg = config_lib.initialize(
+          [
+              "prog",
+              path,
+              "pipeline.num_frames=17",
+              "transformer.attention=flash",
+              "checkpoint.run_name=t",
+              "trainer.optimizer.adam_b1=0.5",
+          ],
+          unittest=True,
+      )
     self.assertIsInstance(cfg, DiffusionConfig)
-    self.assertEqual(cfg.model_name, "wan2.1")
-    self.assertEqual(cfg.num_frames, 17)
-    self.assertEqual(cfg.attention, "flash")
-    # `${pretrained_model_name_or_path}` interpolation in the YAML.
-    self.assertEqual(cfg.wan_transformer_pretrained_model_name_or_path, "Wan-AI/Wan2.1-T2V-14B-Diffusers")
-    self.assertEqual(cfg.logical_axis_rules, (("batch", ("data", "fsdp")), ("heads", "tensor")))
+    self.assertEqual(cfg.pipeline.model_name, "wan2.1")
+    self.assertEqual(cfg.pipeline.num_frames, 17)
+    self.assertEqual(cfg.transformer.attention, "flash")
+    self.assertEqual(cfg.checkpoint.run_name, "t")
+    self.assertEqual(cfg.trainer.optimizer.adam_b1, 0.5)
+    self.assertEqual(cfg.transformer.wan_transformer_pretrained_model_name_or_path, "Wan-AI/Wan2.1-T2V-14B-Diffusers")
+    self.assertEqual(cfg.device.logical_axis_rules, (("batch", ("data", "fsdp")), ("heads", "tensor")))
     self.assertEqual(
-        cfg.text_encoder_logical_axis_rules, (("heads", ("data", "fsdp", "context", "tensor")), ("embed", None))
+        cfg.text_encoder.text_encoder_logical_axis_rules,
+        (("heads", ("data", "fsdp", "context", "tensor")), ("embed", None)),
     )
+
+  def test_all_wan_ymls_have_zero_duplication(self):
+    wan_dir = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "src", "maxtext", "m3", "models", "wan", "configs"
+    )
+    for name in (
+        "wan2.1-t2v-14b.yml",
+        "wan2.1-t2v-1.3b.yml",
+        "wan2.1-i2v-14b-480p.yml",
+        "wan2.2-t2v-5b.yml",
+    ):
+      with self.subTest(name):
+        cfg = config_lib.initialize(["prog", os.path.join(wan_dir, name), "checkpoint.run_name=t"], unittest=True)
+        self.assertIsInstance(cfg, DiffusionConfig)
+        self.assertFalse(cfg.__pydantic_extra__, f"Unexpected top-level extras in {name}: {cfg.__pydantic_extra__}")
+        for sub in cfg._get_subconfigs():  # pylint: disable=protected-access
+          self.assertFalse(sub.__pydantic_extra__, f"Unexpected extras on {type(sub).__name__}: {sub.__pydantic_extra__}")
 
 
 if __name__ == "__main__":

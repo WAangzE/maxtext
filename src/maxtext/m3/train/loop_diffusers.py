@@ -51,12 +51,10 @@ Example (Wan 2.1 14B on one TPU v6e-8 host; float32 master weights fit with unsc
 """
 
 import functools
-import json
 import math
 import os
 import time
 from collections.abc import Callable, Sequence
-from typing import Literal
 
 from absl import app
 from etils import epath
@@ -68,7 +66,6 @@ from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 import optax
 import orbax.checkpoint as ocp
-from pydantic import ConfigDict, Field
 
 from maxtext.checkpoint_conversion.to_maxtext_diffusers import (
     _get_item_from_composite,
@@ -105,30 +102,6 @@ def remat_policy(name: str):
   if name.upper() not in REMAT_POLICIES:
     raise ValueError(f"loop_diffusers supports remat_policy in {sorted(REMAT_POLICIES)}; got {name!r}.")
   return REMAT_POLICIES[name.upper()]
-
-
-class TrainKeys(config_lib.OptimizerConfig):
-  """The training keys the diffusion config does not expose as typed fields, validated (fail-fast) from its flat keys.
-
-  The optimizer fields (`adam_*`, clipping, warmup) are `OptimizerConfig`'s; flat `key=value` overrides do not reach
-  `config.trainer.optimizer` (nested), so they are read here.
-  TODO: declare these in `m3/configs/diffusers_config.py` and read them from `config` directly.
-  """
-
-  model_config = ConfigDict(extra="ignore")
-
-  dataset_type: Literal["synthetic", "synthetic_repeat", "tfrecord"] = "synthetic"
-  gradient_accumulation_steps: int = 1
-  skip_first_n_steps_for_profiler: int = 0
-  profiler_steps: int = 1
-  # The architecture for training from scratch (a dict, or JSON on the command line).
-  transformer_config: dict | str = Field(default_factory=dict)
-  vae_config: dict | str = Field(default_factory=dict)
-
-  @classmethod
-  def from_config(cls, config) -> "TrainKeys":
-    # `config.trainer.optimizer` (nested) first, flat keys (e.g. command-line overrides) on top.
-    return cls.model_validate({**config.trainer.optimizer.model_dump(), **config.get_keys()})
 
 
 def make_optimizer(
@@ -416,25 +389,27 @@ def train_loop(config) -> float:
     raise ValueError("output_dir is required.")
   if not config.tensorboard_dir:
     config.tensorboard_dir = os.path.join(output_dir, "tensorboard", "")
-  keys = TrainKeys.from_config(config)
-  if keys.gradient_accumulation_steps > 1:
+  if config.trainer.gradient_accumulation_steps > 1:
     raise ValueError(
         "loop_diffusers does not accumulate gradients; got "
-        f"gradient_accumulation_steps={keys.gradient_accumulation_steps}."
+        f"gradient_accumulation_steps={config.trainer.gradient_accumulation_steps}."
     )
 
-  mesh = mesh_from_config(config)
-  checkpoint_dir = config.checkpoint_directory or ""
-  # The yml's `transformer_config` / `vae_config` blocks (or JSON command-line overrides); a checkpoint's take
-  # precedence, as they fix the architecture.
-  transformer_config, vae_config = (
-      dict(json.loads(v) if isinstance(v, str) else v) for v in (keys.transformer_config, keys.vae_config)
-  )
+  mesh = mesh_from_config(config.device)
+  checkpoint_dir = config.checkpoint.checkpoint_directory or ""
+  # The yml's `transformer` / `vae_config` blocks; a checkpoint's take precedence, as they fix the architecture.
+  # Exclude runtime dtypes (set by `_wan_model_kwargs`) so `transformer_config` stays JSON-serializable for export.
+  transformer_config = {
+      k: v
+      for k, v in model_init_config_for_wan(config.transformer.model_dump()).items()
+      if k not in ("weights_dtype", "dtype")
+  }
+  vae_config = dict(config.autoencoder.vae_config)
   if checkpoint_dir:
     transformer_config = restore_config(checkpoint_dir, "transformer")
     vae_config = restore_config(checkpoint_dir, "vae") or vae_config  # e.g. an export of a from-scratch run
-  elif not transformer_config:
-    raise ValueError("Training from scratch needs `transformer_config` (the architecture) in the config.")
+  elif not transformer_config or not transformer_config.get("num_layers"):
+    raise ValueError("Training from scratch needs transformer architecture fields (e.g. `num_layers`) in the config.")
   components = DIFFUSERS_PARAM_MAPPING[config.model_name].COMPONENTS
   transformer_cls, vae_cls = _import_class(components["transformer"]), _import_class(components["vae"])
   batch = int(config.global_batch_size_to_train_on)
@@ -460,7 +435,7 @@ def train_loop(config) -> float:
 
   with jax.set_mesh(mesh):
     model = create_model(config, transformer_cls, kwargs, mesh, checkpoint_dir)
-    tx, schedule = make_optimizer(config.trainer, keys)
+    tx, schedule = make_optimizer(config.trainer, config.trainer.optimizer)
     optimizer = nnx.Optimizer(model, tx, wrt=nnx.Param)
     num_params = sum(x.size for x in jax.tree.leaves(nnx.state(model, nnx.Param)))
     max_logging.log(
@@ -474,11 +449,11 @@ def train_loop(config) -> float:
     )
     # Walk the model and optimizer graphs once, so `nnx.jit` does not split and merge them on every step.
     step_fn = nnx.cached_partial(train_step, model, optimizer)
-    batch_fn = make_batch_fn(config, keys.dataset_type, mesh, latent_shape, text_shape)
-    rng = jax.random.key(config.seed)
+    batch_fn = make_batch_fn(config, config.data.dataset_type, mesh, latent_shape, text_shape)
+    rng = jax.random.key(config.trainer.seed)
     # xprof window: skip the first steps (compilation), then trace `profiler_steps` steps.
-    first_profiled = min(keys.skip_first_n_steps_for_profiler, max_train_steps - 1)
-    last_profiled = min(first_profiled + max(keys.profiler_steps, 1), max_train_steps) - 1
+    first_profiled = min(config.trainer.skip_first_n_steps_for_profiler, max_train_steps - 1)
+    last_profiled = min(first_profiled + max(config.trainer.profiler_steps, 1), max_train_steps) - 1
     profiler = Profiler(config) if profiler_enabled(config) else None
     # Steps are logged one iteration late, as in `loop.py`: reading step N-1's metrics after dispatching step N keeps
     # one step queued. Step time and loss are averaged over the steps since the previous log (the per-step loss is

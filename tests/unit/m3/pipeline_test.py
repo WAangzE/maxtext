@@ -148,17 +148,22 @@ class WanPipelineHelpersTest(unittest.TestCase):
     for name, (model_type, supported_types, image_encoder_class) in expected.items():
       with self.subTest(name):
         path = os.path.join(_WAN_CONFIG_DIR, name)
-        cfg = config_lib.initialize(["prog", path, "run_name=t"], unittest=True)
-        self.assertEqual(cfg.pipeline_class, wan_cls)
-        self.assertEqual(cfg.model_type, model_type)
-        self.assertEqual(list(cfg.supported_types), supported_types)
-        self.assertEqual(cfg.image_encoder_class, image_encoder_class)
-        self.assertEqual(cfg.image_path, "")  # the I2V conditioning image is always passed on the CLI
+        cfg = config_lib.initialize(["prog", path, "checkpoint.run_name=t"], unittest=True)
+        self.assertEqual(cfg.pipeline.pipeline_class, wan_cls)
+        self.assertEqual(cfg.pipeline.model_type, model_type)
+        self.assertEqual(list(cfg.pipeline.supported_types), supported_types)
+        self.assertEqual(cfg.pipeline.image_encoder_class, image_encoder_class)
+        if model_type == "I2V":
+          self.assertTrue(cfg.pipeline.image_path)
+        else:
+          self.assertEqual(cfg.pipeline.image_path, "")
         self.assertIs(sample.get_pipeline_class(cfg), wan_pipeline.WanPipeline2_1)
         other = "T2V" if model_type == "I2V" else "I2V"
         with self.assertRaises(NotImplementedError):
           sample.get_pipeline_class(
-              config_lib.initialize(["prog", path, "run_name=t", f"model_type={other}"], unittest=True)
+              config_lib.initialize(
+                  ["prog", path, "checkpoint.run_name=t", f"pipeline.model_type={other}"], unittest=True
+              )
           )
 
   def test_load_conditioning_image(self):

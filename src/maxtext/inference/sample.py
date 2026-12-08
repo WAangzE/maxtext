@@ -103,7 +103,7 @@ def inference_generate_video(config, pipeline, filename_prefix=""):
       f" {len(prompts)}, video prefix: {filename_prefix}"
   )
 
-  gcs_output_path = utils_wan.get_gcs_output_path(config)
+  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint)
   saved_video_paths = []
 
   if not is_multi_prompt:
@@ -249,7 +249,7 @@ def run(config, pipeline=None, filename_prefix=""):
 
   s0 = time.perf_counter()
   saved_video_path = []
-  gcs_output_path = utils_wan.get_gcs_output_path(config)
+  gcs_output_path = utils_wan.get_gcs_output_path(config.checkpoint)
 
   if not is_multi_prompt:
     prompt = [prompts[0]] * batch_size

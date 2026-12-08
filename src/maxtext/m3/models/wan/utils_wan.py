@@ -26,7 +26,6 @@ from jax.sharding import PartitionSpec as P
 from maxtext.m3.core import sharding as m3_sharding
 from maxtext.m3.core.sharding import TensorType, create_mesh
 from maxtext.utils import max_logging
-import yaml
 
 # Tokamax's Splash attention kernel (TPU flash attention), under either of its two module layouts.
 try:
@@ -157,16 +156,6 @@ def constrain(sharding: m3_sharding.Sharding | None, x: Any, tensor_name: str, a
 
 # The bundled Wan 2.1 config, the home of the default rule tables.
 WAN21_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "configs", "wan2.1-t2v-14b.yml")
-
-
-def yml_rules(key: str, path: str = WAN21_CONFIG_PATH) -> tuple:
-  """The `key` rule table (e.g. `"logical_axis_rules"`) of the yml at `path`, for `<Strategy>.from_rules`.
-
-  The drivers pass `config.<key>` (which honours command-line overrides); this reads the file directly, for tests and
-  tools that build models without a full config.
-  """
-  with open(path, "rt", encoding="utf-8") as f:
-    return tuple(yaml.safe_load(f)[key])
 
 
 _ACTIVATIONS = {

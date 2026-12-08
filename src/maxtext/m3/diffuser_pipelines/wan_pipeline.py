@@ -1007,7 +1007,7 @@ class WanPipeline(DiffusionPipeline):
       load_scheduler=True,
   ):
     """Create the mesh and load the shared VAE, text encoder, tokenizer and scheduler components."""
-    mesh = create_wan_mesh(config)
+    mesh = create_wan_mesh(config.device)
     devices_array = mesh.devices
 
     vae_spatial = getattr(config, "vae_spatial", -1)
@@ -1658,7 +1658,7 @@ class WanPipeline2_1(WanPipeline):
     transformer = None
     try:
       if load_transformer:
-        mesh = create_wan_mesh(config)
+        mesh = create_wan_mesh(config.device)
         devices_array = mesh.devices
         rngs = nnx.Rngs(jax.random.key(config.seed))
         transformer = super().load_transformer(
