@@ -19,6 +19,7 @@
 from collections.abc import Callable
 import dataclasses
 import functools
+import inspect
 from typing import Any, List, Literal, NamedTuple, Tuple
 import jax
 from jax.experimental.pallas import tpu as pltpu
@@ -116,6 +117,8 @@ def gmm(
     rhs_amax: jnp.ndarray | None = None,
     rhs_scale_kept_axes: tuple[int, ...] = (),
     gmm_v2_tail_chunks: bool = False,
+    fwd_rhs_buffer_count: int | None = None,
+    rhs_transposed_anchor: jnp.ndarray | None = None,
 ):
   """Grouped matrix multiplication operation.
 
@@ -130,10 +133,23 @@ def gmm(
   `rhs_scale_kept_axes`: the rhs axes that amax kept; the weight all-gather gathers the scale only along these.
   `gmm_v2_tail_chunks` passes tail_chunks to the gmm_v2 forward and DLHS
   kernels (see pallas_mosaic_tpu_v2_gmm_kernel.gmm_v2).
+  `fwd_rhs_buffer_count`: optional VMEM pipeline buffer count (>= 2) for RHS weights in the
+  upstream Tokamax gmm_v2 forward kernel (`TileSizes.rhs_buffer_count`).
+  `rhs_transposed_anchor`: optional zero-cost `[G, N, K]` anchor that receives `dW^T` directly from
+  upstream Tokamax `tgmm_v2(..., transpose_out=True)` in backward while `rhs` receives zero cotangent.
   """
   lhs_ndim = (lhs.qvalue if isinstance(lhs, qpl.QArray) else lhs).ndim
   if (lhs_ndim == 3 or out_is_3d) and not (use_tokamax_backend and use_gmm_v2):
     raise NotImplementedError("3D lhs / out requires use_tokamax_backend=True and use_gmm_v2=True.")
+  if fwd_rhs_buffer_count is not None:
+    if isinstance(fwd_rhs_buffer_count, bool) or not isinstance(fwd_rhs_buffer_count, int) or fwd_rhs_buffer_count < 2:
+      raise ValueError(f"fwd_rhs_buffer_count must be an int >= 2 or None, got {fwd_rhs_buffer_count!r}.")
+    if not (use_tokamax_backend and use_gmm_v2):
+      raise NotImplementedError("fwd_rhs_buffer_count requires use_tokamax_backend=True and use_gmm_v2=True.")
+    if use_gmm_v2_heuristic_tiling:
+      raise NotImplementedError("fwd_rhs_buffer_count is not supported with use_gmm_v2_heuristic_tiling=True.")
+    if gmm_v2_tail_chunks:
+      raise NotImplementedError("fwd_rhs_buffer_count is not supported with gmm_v2_tail_chunks=True.")
   if interpret is None:
     # Default to native (TPU) lowering. `jax.devices()[0]` is NOT the compile TARGET:
     # during train_compile the local backend is CPU (JAX_PLATFORMS=cpu) while the mesh
@@ -175,10 +191,32 @@ def gmm(
 
   lhs_dtype = preferred_element_type if isinstance(lhs, qpl.QArray) else lhs.dtype
   rhs_dtype = preferred_element_type if isinstance(rhs, qpl.QArray) else rhs.dtype
+  transpose_drhs = rhs_transposed_anchor is not None
+  if transpose_drhs:
+    if not (use_tokamax_backend and use_gmm_v2):
+      raise NotImplementedError("rhs_transposed_anchor requires use_tokamax_backend=True and use_gmm_v2=True.")
+    if use_gmm_v2_heuristic_tiling:
+      raise NotImplementedError("rhs_transposed_anchor is not supported with use_gmm_v2_heuristic_tiling=True.")
+    if weight_gather_axes or flat_fsdp_shard is not None:
+      raise NotImplementedError("rhs_transposed_anchor is not supported with weight_gather_axes or flat_fsdp_shard.")
+    if return_rhs:
+      raise NotImplementedError("rhs_transposed_anchor is not supported with return_rhs=True.")
+    if isinstance(rhs, qpl.QArray) or rhs.ndim != 3:
+      raise NotImplementedError("rhs_transposed_anchor requires an unquantized 3D rhs array.")
+    expected_anchor_shape = (rhs.shape[0], rhs.shape[2], rhs.shape[1])
+    if rhs_transposed_anchor.shape != expected_anchor_shape:
+      raise ValueError(
+          f"rhs_transposed_anchor shape {rhs_transposed_anchor.shape} must match transposed rhs shape"
+          f" {expected_anchor_shape}."
+      )
+    if jnp.dtype(rhs_transposed_anchor.dtype) != jnp.dtype(rhs_dtype):
+      raise ValueError(
+          f"rhs_transposed_anchor dtype {rhs_transposed_anchor.dtype} must match rhs dtype {rhs_dtype}."
+      )
   gmm_fwd_bwd = lambda *args: _gmm_fwd(*args)[0]  # pylint: disable=C3001
   gmm_fwd_bwd = jax.custom_vjp(
       gmm_fwd_bwd,
-      nondiff_argnums=(3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28),
+      nondiff_argnums=(3, 4, 7, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 19, 20, 21, 22, 23, 25, 27, 28, 29, 31),
   )
   gmm_fwd_bwd.defvjp(_gmm_fwd, functools.partial(_gmm_bwd, lhs_dtype, rhs_dtype))
   out, lhs_out, rhs_out = gmm_fwd_bwd(
@@ -211,6 +249,9 @@ def gmm(
       rhs_amax,
       rhs_scale_kept_axes,
       gmm_v2_tail_chunks,
+      fwd_rhs_buffer_count,
+      rhs_transposed_anchor,
+      transpose_drhs,
   )
   if return_lhs and return_rhs:
     return out, lhs_out, rhs_out
@@ -276,6 +317,9 @@ def _gmm_fwd(
     rhs_amax: jnp.ndarray | None = None,
     rhs_scale_kept_axes: tuple[int, ...] = (),
     gmm_v2_tail_chunks: bool = False,
+    fwd_rhs_buffer_count: int | None = None,
+    rhs_transposed_anchor: jnp.ndarray | None = None,
+    transpose_drhs: bool = False,
 ) -> tuple[
     tuple[jnp.ndarray, jnp.ndarray | qpl.QArray, jnp.ndarray | qpl.QArray],
     tuple[
@@ -299,7 +343,7 @@ def _gmm_fwd(
   gmm() drops lhs unless return_lhs=True and rhs unless return_rhs=True.
   """
 
-  del use_dlhs_transpose_rhs  # Only affects the custom backward pass.
+  del use_dlhs_transpose_rhs, rhs_transposed_anchor, transpose_drhs  # Only affect the custom backward pass.
 
   # Track whether operands arrived as QArray (e.g. from token all-gather quantization
   # or gathered weights) to return matching cotangent containers in backward pass.
@@ -373,6 +417,7 @@ def _gmm_fwd(
         quantization_rule,
         out_is_3d=out_is_3d,
         tail_chunks=gmm_v2_tail_chunks,
+        rhs_buffer_count=fwd_rhs_buffer_count,
     )
   else:
     out = _fwd_run_megablox(
@@ -595,13 +640,58 @@ def _is_fuser_aligned_tile(tile_size: int, full_dim: int | None = None, num_lane
   return tile_size == full_dim or (tile_size % (8 * num_lanes) == 0 and (full_dim is None or full_dim % tile_size == 0))
 
 
-def _upstream_tiles(tile_info: gmm_v2.TileSizes, up_gmm: Any):
-  return up_gmm.TileSizes(
-      tile_m=tile_info.tile_m,
-      tile_k=tile_info.tile_k,
-      tile_n=tile_info.tile_n,
-      bucket_base=tile_info.tile_m,
-  )
+def _fn_accepts_kwarg(fn: Any, kwarg: str) -> bool:
+  """Returns whether `fn` accepts keyword argument `kwarg` (or arbitrary `**kwargs`)."""
+  if fn is None:
+    return False
+  try:
+    params = inspect.signature(fn).parameters
+  except (TypeError, ValueError):
+    return False
+  return kwarg in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _upstream_gmm_supports_rhs_buffer_count(up_gmm: Any) -> bool:
+  """Returns whether upstream Tokamax `gmm_v2.TileSizes` accepts `rhs_buffer_count`."""
+  tile_sizes_cls = getattr(up_gmm, "TileSizes", None)
+  if tile_sizes_cls is None:
+    return False
+  if dataclasses.is_dataclass(tile_sizes_cls):
+    return any(f.name == "rhs_buffer_count" for f in dataclasses.fields(tile_sizes_cls))
+  return _fn_accepts_kwarg(tile_sizes_cls, "rhs_buffer_count")
+
+
+def _upstream_tgmm_supports_transpose_out(up_tgmm: Any, fuser: Any = None) -> bool:
+  """Returns whether upstream Tokamax `tgmm_v2` (and optional `gmm_fuser.tgmm_v2_fusible`) accepts `transpose_out`."""
+  if not _fn_accepts_kwarg(getattr(up_tgmm, "tgmm_v2", None), "transpose_out"):
+    return False
+  if fuser is not None and not _fn_accepts_kwarg(getattr(fuser, "tgmm_v2_fusible", None), "transpose_out"):
+    return False
+  return True
+
+
+def _upstream_tiles(
+    tile_info: gmm_v2.TileSizes,
+    up_gmm: Any,
+    rhs_buffer_count: int | None = None,
+):
+  """Converts MaxText TileSizes into upstream Tokamax `gmm_v2.TileSizes`."""
+  kwargs: dict[str, Any] = {
+      "tile_m": tile_info.tile_m,
+      "tile_k": tile_info.tile_k,
+      "tile_n": tile_info.tile_n,
+      "bucket_base": tile_info.tile_m,
+  }
+  if rhs_buffer_count is not None:
+    if isinstance(rhs_buffer_count, bool) or not isinstance(rhs_buffer_count, int) or rhs_buffer_count < 2:
+      raise ValueError(f"rhs_buffer_count must be an int >= 2 or None, got {rhs_buffer_count!r}.")
+    if not _upstream_gmm_supports_rhs_buffer_count(up_gmm):
+      raise NotImplementedError(
+          "rhs_buffer_count requires an upstream Tokamax whose gmm_v2.TileSizes supports `rhs_buffer_count`"
+          " (tokamax > 0.0.18)."
+      )
+    kwargs["rhs_buffer_count"] = rhs_buffer_count
+  return up_gmm.TileSizes(**kwargs)
 
 
 def _gmm_route(
@@ -612,16 +702,27 @@ def _gmm_route(
     tail_chunks: bool,
     *,
     k_dim: int | None = None,
+    rhs_buffer_count: int | None = None,
 ) -> Literal["fuser", "upstream", "fork"]:
   """Selects the GMM v2 execution backend route.
 
   | Condition                                                        | Route      |
   |------------------------------------------------------------------|------------|
+  | rhs_buffer_count set + 3D lhs, not ps, aligned                   | "fuser"    |
+  | rhs_buffer_count set + other explicit tile_info                  | "upstream" |
   | tail_chunks=True or heuristic (callable) tile_info               | "fork"     |
   | 3D lhs, not partial_sum, explicit full_dim or aligned divisor    | "fuser"    |
   | Remaining 3D calls (out_is_3d, 3D partial_sum, unaligned tile_k) | "upstream" |
   | Plain 2D calls (lhs_ndim == 2, not out_is_3d, incl. 2D ps)       | "fork"     |
   """
+  if rhs_buffer_count is not None:
+    if tail_chunks or callable(tile_info):
+      raise NotImplementedError(
+          "rhs_buffer_count requires explicit tiling and tail_chunks=False on upstream Tokamax gmm_v2."
+      )
+    if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
+      return "fuser"
+    return "upstream"
   if tail_chunks or callable(tile_info):
     return "fork"
   if lhs_ndim == 3 and not has_partial_sum and _is_fuser_aligned_tile(tile_info.tile_k, k_dim):
@@ -643,11 +744,16 @@ def _jitted_fused_gmm(
     maybe_quantize_lhs: bool,
     zero_initialize: bool,
     transpose_rhs: bool,
+    rhs_buffer_count: int | None = None,
 ):
   """Returns a cached jax.jit-wrapped fused GMM callable so eager calls reuse the JIT cache."""
   del module_ids
   assert gmm_fuser is not None and tokamax_gmm_v2 is not None and op_fusion is not None
-  fuser_tiles = tokamax_gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=tile_m)
+  fuser_tiles = _upstream_tiles(
+      gmm_v2.TileSizes(tile_m=tile_m, tile_k=tile_k, tile_n=tile_n),
+      tokamax_gmm_v2,
+      rhs_buffer_count=rhs_buffer_count,
+  )
 
   def _fused_gmm(lhs_arr, rhs_arr, gs, r_scale, g_offset, l_scale):
     assert gmm_fuser is not None
@@ -686,8 +792,9 @@ def _call_gmm_v2(
     transpose_rhs: bool = False,
     out_is_3d: bool = False,
     tail_chunks: bool = False,
+    rhs_buffer_count: int | None = None,
 ) -> jnp.ndarray:
-  """Routes 3D GMM paths through upstream Tokamax gmm_fuser / gmm_v2 when available."""
+  """Routes 3D GMM paths (and `rhs_buffer_count` overrides) through upstream Tokamax gmm_fuser / gmm_v2."""
   if (fuser := gmm_fuser) is not None and (up_gmm := tokamax_gmm_v2) is not None and (fusion := op_fusion) is not None:
     route = _gmm_route(
         lhs.ndim,
@@ -696,6 +803,7 @@ def _call_gmm_v2(
         tile_info,
         tail_chunks,
         k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
+        rhs_buffer_count=rhs_buffer_count,
     )
     if route == "fuser":
       assert not callable(tile_info)
@@ -709,6 +817,7 @@ def _call_gmm_v2(
           bool(maybe_quantize_lhs),
           bool(zero_initialize),
           bool(transpose_rhs),
+          rhs_buffer_count,
       )
       out = fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset), lhs_scale)
       return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
@@ -721,7 +830,7 @@ def _call_gmm_v2(
           group_sizes=group_sizes,
           rhs_scale=rhs_scale,
           partial_sum=ps_2d,
-          tile_info=_upstream_tiles(tile_info, up_gmm),
+          tile_info=_upstream_tiles(tile_info, up_gmm, rhs_buffer_count=rhs_buffer_count),
           vmem_limit_bytes=_tpu_vmem_limit_bytes(),
           preferred_element_type=jnp.dtype(preferred_element_type),
           group_offset=_group_offset_1d(group_offset),
@@ -731,6 +840,10 @@ def _call_gmm_v2(
           transpose_rhs=transpose_rhs,
       )
       return out.reshape(out.shape[0], out.shape[1] // 128, 128) if out_is_3d else out
+  elif rhs_buffer_count is not None:
+    raise NotImplementedError(
+        "rhs_buffer_count requires upstream Tokamax gmm_v2 with TileSizes.rhs_buffer_count (tokamax > 0.0.18)."
+    )
 
   fallback_tiles = gmm_v2.calculate_tiling if callable(tile_info) else tile_info
   return gmm_v2.gmm_v2(
@@ -763,6 +876,7 @@ def _fwd_run_tokamax_v2(
     quantization_rule: qwix.QtRule | None = None,
     out_is_3d: bool = False,
     tail_chunks: bool = False,
+    rhs_buffer_count: int | None = None,
 ) -> jnp.ndarray:
   """Executes the Tokamax GMM V2 backend for forward pass OUT = LHS @ RHS."""
   rhs_operand = rhs
@@ -806,6 +920,7 @@ def _fwd_run_tokamax_v2(
       maybe_quantize_lhs=maybe_quantize_lhs,
       out_is_3d=out_is_3d,
       tail_chunks=tail_chunks,
+      rhs_buffer_count=rhs_buffer_count,
   )
 
   # gmm_v2 only rescales output when it quantizes lhs internally; for pre-quantized QArray
@@ -872,6 +987,8 @@ def _gmm_bwd(
     tc_unsort_cfg: TcUnsortCfg | None,
     rhs_scale_kept_axes: tuple[int, ...],
     gmm_v2_tail_chunks: bool,
+    fwd_rhs_buffer_count: int | None,
+    transpose_drhs: bool,
     residual: tuple[
         jnp.ndarray | qpl.QArray,
         jnp.ndarray | qpl.QArray,
@@ -885,16 +1002,17 @@ def _gmm_bwd(
     grad: jnp.ndarray,
 ) -> tuple[
     jnp.ndarray | qpl.QArray,
-    jnp.ndarray | qpl.QArray,
+    jnp.ndarray | qpl.QArray | None,
     None,
     None,
     jnp.ndarray | None,
     jnp.ndarray | None,
     None,
     None,
+    jnp.ndarray | qpl.QArray | None,
 ]:
   """Backward function for throughput GMM VJP."""
-  del rhs_scale_kept_axes  # Only used by the forward weight all-gather.
+  del rhs_scale_kept_axes, fwd_rhs_buffer_count  # Only used by the forward pass.
   (
       residual_lhs,
       residual_rhs,
@@ -1018,6 +1136,7 @@ def _gmm_bwd(
       use_gmm_v2_heuristic_tiling,
       partial_sum=drhs_partial_sum,
       flat_rhs_shard=flat_fsdp_shard is not None,
+      transpose_out=transpose_drhs,
   )
 
   # 5. Output Formatting
@@ -1046,7 +1165,9 @@ def _gmm_bwd(
         qtype=residual_rhs.qtype,
     )
 
-  return dlhs, drhs, None, None, d_existing_out, dpartial_sum, None, None
+  if transpose_drhs:
+    return dlhs, None, None, None, d_existing_out, dpartial_sum, None, None, drhs
+  return dlhs, drhs, None, None, d_existing_out, dpartial_sum, None, None, None
 
 
 def _check_tc_unsort_bwd_supported(
@@ -1441,9 +1562,12 @@ def _compute_drhs(
     use_gmm_v2_heuristic_tiling: bool,
     partial_sum: jnp.ndarray | None = None,
     flat_rhs_shard: bool = False,
+    transpose_out: bool = False,
 ) -> jnp.ndarray:
   """Routes execution of DRHS based on backend choices."""
   if use_tokamax_backend and not use_gmm_v2:
+    if transpose_out:
+      raise NotImplementedError("transpose_out=True requires use_tokamax_backend=True and use_gmm_v2=True.")
     drhs = _drhs_run_tokamax_v1(drhs_dout, lhs, group_sizes, rhs_dtype, use_manual_quantization)
   elif use_tokamax_backend and use_gmm_v2:
     drhs = _drhs_run_tokamax_v2(
@@ -1456,8 +1580,11 @@ def _compute_drhs(
         tiling,
         use_gmm_v2_heuristic_tiling,
         partial_sum=partial_sum,
+        transpose_out=transpose_out,
     )
   else:
+    if transpose_out:
+      raise NotImplementedError("transpose_out=True requires use_tokamax_backend=True and use_gmm_v2=True.")
     drhs = _drhs_run_megablox(
         drhs_dout, lhs, group_sizes, group_offset, num_actual_groups, rhs_dtype, tiling, interpret, rhs_vma_axes
     )
@@ -1540,15 +1667,27 @@ def _tgmm_route(
     *,
     k_dim: int | None = None,
     n_dim: int | None = None,
+    transpose_out: bool = False,
 ) -> Literal["fuser", "upstream", "fork"]:
   """Selects the TGMM v2 execution backend route.
 
   | Condition                                                        | Route      |
   |------------------------------------------------------------------|------------|
+  | transpose_out=True + 3D lhs/rhs, not ps, aligned                 | "fuser"    |
+  | transpose_out=True + other explicit tile_info                    | "upstream" |
   | heuristic (callable) tile_info, or 2D lhs & 2D rhs               | "fork"     |
   | 3D lhs or rhs, not partial_sum, explicit aligned tiles           | "fuser"    |
   | 3D lhs or rhs with explicit tiles + partial_sum / unaligned      | "upstream" |
   """
+  if transpose_out:
+    if callable(tile_info):
+      raise NotImplementedError("transpose_out=True requires explicit tiling on upstream Tokamax tgmm_v2.")
+    if (lhs_ndim == 3 or rhs_ndim == 3) and not has_partial_sum:
+      lhs_ok = lhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_k, k_dim)
+      rhs_ok = rhs_ndim != 3 or _is_fuser_aligned_tile(tile_info.tile_n, n_dim)
+      if lhs_ok and rhs_ok:
+        return "fuser"
+    return "upstream"
   if callable(tile_info) or (lhs_ndim != 3 and rhs_ndim != 3):
     # Plain 2D and heuristic calls stay on the fork until the forked kernels are removed (b/560195193).
     return "fork"
@@ -1569,6 +1708,7 @@ def _jitted_fused_tgmm(
     tile_n: int,
     vmem_limit_bytes: int | None,
     out_dtype: jnp.dtype,
+    transpose_out: bool = False,
 ):
   """Returns a cached jax.jit-wrapped fused TGMM callable so eager calls reuse the JIT cache."""
   del module_ids
@@ -1577,6 +1717,7 @@ def _jitted_fused_tgmm(
 
   def _fused_tgmm(lhs_arr, rhs_arr, gs, r_scale, g_offset):
     assert gmm_fuser is not None
+    extra_kwargs: dict[str, Any] = {"transpose_out": True} if transpose_out else {}
     return gmm_fuser.tgmm_v2_fusible(
         lhs=_to_2d(lhs_arr),
         rhs=_to_2d(rhs_arr),
@@ -1587,6 +1728,7 @@ def _jitted_fused_tgmm(
         tile_info=fuser_tiles,
         vmem_limit_bytes=vmem_limit_bytes,
         preferred_element_type=out_dtype,
+        **extra_kwargs,
     )
 
   return jax.jit(op_fusion.fuse(_fused_tgmm))
@@ -1605,8 +1747,9 @@ def _call_tgmm_v2(
     preferred_element_type: jax.typing.DTypeLike,
     tiling: tuple,
     use_gmm_v2_heuristic_tiling: bool,
+    transpose_out: bool = False,
 ) -> jnp.ndarray:
-  """Routes 3D DRHS TGMM through upstream Tokamax gmm_fuser / tgmm_v2 when available."""
+  """Routes 3D DRHS TGMM (and `transpose_out=True`) through upstream Tokamax gmm_fuser / tgmm_v2."""
   explicit_tiles = gmm_v2.TileSizes(tile_m=tiling[6], tile_k=tiling[7], tile_n=tiling[8])
   tile_info = tgmm_v2.calculate_tgmm_tiling if use_gmm_v2_heuristic_tiling else explicit_tiles
   if (
@@ -1622,8 +1765,14 @@ def _call_tgmm_v2(
         tile_info,
         k_dim=lhs.shape[1] * lhs.shape[2] if lhs.ndim == 3 else None,
         n_dim=rhs.shape[1] * rhs.shape[2] if rhs.ndim == 3 else None,
+        transpose_out=transpose_out,
     )
     if route == "fuser":
+      if transpose_out and not _upstream_tgmm_supports_transpose_out(up_tgmm, fuser):
+        raise NotImplementedError(
+            "transpose_out=True requires an upstream Tokamax whose tgmm_v2 and gmm_fuser.tgmm_v2_fusible "
+            "support `transpose_out` (tokamax > 0.0.18)."
+        )
       fn = _jitted_fused_tgmm(
           (id(fuser), id(up_gmm), id(fusion)),
           int(num_actual_groups),
@@ -1632,9 +1781,16 @@ def _call_tgmm_v2(
           int(explicit_tiles.tile_n),
           _tpu_vmem_limit_bytes(),
           jnp.dtype(preferred_element_type),
+          bool(transpose_out),
       )
       return fn(lhs, rhs, group_sizes, rhs_scale, _group_offset_1d(group_offset))
     if route == "upstream":
+      if transpose_out and not _upstream_tgmm_supports_transpose_out(up_tgmm):
+        raise NotImplementedError(
+            "transpose_out=True requires an upstream Tokamax whose tgmm_v2 supports `transpose_out` "
+            "(tokamax > 0.0.18)."
+        )
+      extra_kwargs: dict[str, Any] = {"transpose_out": True} if transpose_out else {}
       return up_tgmm.tgmm_v2(
           lhs=_to_2d(lhs),
           rhs=_to_2d(rhs),
@@ -1646,7 +1802,12 @@ def _call_tgmm_v2(
           group_offset=_group_offset_1d(group_offset),
           tile_info=_upstream_tiles(explicit_tiles, up_gmm),
           vmem_limit_bytes=_tpu_vmem_limit_bytes(),
+          **extra_kwargs,
       )
+  elif transpose_out:
+    raise NotImplementedError(
+        "transpose_out=True requires upstream Tokamax tgmm_v2 with `transpose_out` support (tokamax > 0.0.18)."
+    )
 
   return tgmm_v2.tgmm_v2(
       lhs=lhs,
@@ -1672,6 +1833,7 @@ def _drhs_run_tokamax_v2(
     tiling: tuple,
     use_gmm_v2_heuristic_tiling: bool,
     partial_sum: jnp.ndarray | None = None,
+    transpose_out: bool = False,
 ) -> jnp.ndarray:
   """Executes Tokamax TGMM V2 backend for DRHS = LHS^T @ DRHS_dout."""
   drhs_rhs = drhs_dout.qvalue if isinstance(drhs_dout, qpl.QArray) else drhs_dout
@@ -1692,6 +1854,7 @@ def _drhs_run_tokamax_v2(
       preferred_element_type=rhs_dtype,
       tiling=tiling,
       use_gmm_v2_heuristic_tiling=use_gmm_v2_heuristic_tiling,
+      transpose_out=transpose_out,
   )
 
 
