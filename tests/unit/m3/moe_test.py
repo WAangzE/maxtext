@@ -2331,6 +2331,91 @@ class TPUExecutionParityTest(parameterized.TestCase):
           tol,
       )
 
+  def test_tpu_ungated_tokamax_bf16_norm_overflow_grad_parity(self):
+    devices = jax.devices()
+    n = len(devices)
+    mesh = create_mesh(ici={"data": 1, "fsdp": n // 4, "expert": 2, "tensor": 2}, devices=devices)
+    sharding = DefaultSharding()
+
+    num_experts, embed, mlp, batch, length, top_k = 4, 256, 256, n, 16, 2
+    x, weights, indices, _ = _make_routing_inputs(
+        batch=batch, length=length, embed=embed, num_experts=num_experts, top_k=top_k, dtype=jnp.bfloat16, seed=71
+    )
+    # Force all tokens onto experts {0, 1} on EP rank 0 so overflow rounds execute under jax.lax.cond.
+    indices = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), indices.shape)
+    stats = m3_moe.compute_ep_overflow_stats(indices, num_experts=num_experts, ep_size=2, dropless_buffer_factor=1.25)
+    self.assertTrue(stats["overflow_triggered"])
+    self.assertEqual(stats["tokens_dropped"], 0)
+
+    up, down, norm_w = _make_ungated_weights(num_experts=num_experts, embed=embed, mlp=mlp, seed=72)
+    up = up.astype(jnp.bfloat16)
+    down = down.astype(jnp.bfloat16)
+    cotangent = jax.random.normal(jax.random.key(73), x.shape, dtype=jnp.float32)
+
+    ref_mesh = create_mesh(devices=devices[:1])
+    with jax.set_mesh(ref_mesh):
+
+      @jax.jit
+      def ref_step_fn(xi, wi, ui, di, nwi):
+        def ref_loss_fn(x_in, w_in, u_in, d_in, nw_in):
+          y = m3_moe.DENSE.ungated(
+              x_in, w_in, indices, u_in, d_in, post_expert_norm_weight=nw_in, post_expert_norm_eps=1e-6
+          )
+          return jnp.mean(jnp.sum(y.astype(jnp.float32) * cotangent, axis=-1)), y
+
+        (_, y), grads = jax.value_and_grad(ref_loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(xi, wi, ui, di, nwi)
+        return y, grads
+
+      ref_out, ref_grads = ref_step_fn(x, weights, up, down, norm_w)
+
+    exec_tpu = m3_moe.MoEExecutor(
+        kind="tokamax",
+        batch=("data", "fsdp", "expert"),
+        experts="expert",
+        mlp="tensor",
+        dropless_buffer_factor=1.25,
+    )
+    with jax.set_mesh(mesh):
+      tok_s = NamedSharding(mesh, sharding("tokens", ("batch", "length", "embed"), m3_moe.TensorType.ACTIVATION))
+      rk_s = NamedSharding(mesh, P(("data", "fsdp", "expert"), None, None))
+      up_s = NamedSharding(mesh, P("expert", None, "tensor"))
+      dn_s = NamedSharding(mesh, P("expert", "tensor", None))
+      nw_s = NamedSharding(mesh, P("expert", None))
+
+      x_d = jax.device_put(x, tok_s)
+      w_d = jax.device_put(weights, rk_s)
+      idx_d = jax.device_put(indices, rk_s)
+      cot_d = jax.device_put(cotangent, tok_s)
+      up_d = jax.device_put(up, up_s)
+      dn_d = jax.device_put(down, dn_s)
+      nw_d = jax.device_put(norm_w, nw_s)
+
+      @jax.jit
+      def step_fn(xi, wi, ui, di, nwi):
+        def loss_fn(x_in, w_in, u_in, d_in, nw_in):
+          y = exec_tpu.ungated(x_in, w_in, idx_d, u_in, d_in, post_expert_norm_weight=nw_in, post_expert_norm_eps=1e-6)
+          return jnp.mean(jnp.sum(y.astype(jnp.float32) * cot_d, axis=-1)), y
+
+        (loss, y), grads = jax.value_and_grad(loss_fn, argnums=(0, 1, 2, 3, 4), has_aux=True)(xi, wi, ui, di, nwi)
+        return loss, y, grads
+
+      loss, got_out, got_grads = step_fn(x_d, w_d, up_d, dn_d, nw_d)
+      _, pert_out, _ = step_fn(x_d, w_d, up_d, dn_d, nw_d * 1.5)
+
+    self.assertTrue(bool(jnp.isfinite(loss)))
+    np.testing.assert_allclose(
+        np.asarray(got_out, dtype=np.float32), np.asarray(ref_out, dtype=np.float32), rtol=2e-2, atol=2e-2
+    )
+    for g_got, g_ref in zip(got_grads, ref_grads):
+      self.assertEqual(g_got.dtype, g_ref.dtype)
+      np.testing.assert_allclose(
+          np.asarray(g_got, dtype=np.float32), np.asarray(g_ref, dtype=np.float32), rtol=2e-2, atol=2e-2
+      )
+    self.assertGreater(
+        float(np.max(np.abs(np.asarray(pert_out, dtype=np.float32) - np.asarray(ref_out, dtype=np.float32)))),
+        1e-2,
+    )
+
 
 class LoadBalanceLossMaskingTest(parameterized.TestCase):
   """Verifies padding masking (`!= 0`) and packed `segment_ids` binarization with negative controls."""
@@ -3529,6 +3614,303 @@ class MoEDroplessOverflowBufferTest(parameterized.TestCase):
       with jax.set_mesh(mesh_fsdp_ep):
         (_, got_div), grads_div = _run_fused(ex_fsdp_ep, div_idx)
       _assert_matches(got_div, grads_div, ref_div, grads_ref_div)
+
+
+def _make_ungated_weights(
+    num_experts: int = 8,
+    embed: int = 16,
+    mlp: int = 16,
+    *,
+    seed: int = 20,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+  """Builds deterministic float32 `(up_proj, down_proj, post_expert_norm_weight)`."""
+  k0, k1, k2 = jax.random.split(jax.random.key(seed), 3)
+  up = jax.random.normal(k0, (num_experts, embed, mlp), dtype=jnp.float32) / math.sqrt(embed)
+  down = jax.random.normal(k1, (num_experts, mlp, embed), dtype=jnp.float32) / math.sqrt(mlp)
+  norm_w = 1.0 + 0.25 * jax.random.normal(k2, (num_experts, embed), dtype=jnp.float32)
+  return up, down, norm_w
+
+
+def _ungated_slot_reference(x, weights, indices, up, down, norm_w, eps):
+  """Per-slot gather reference mirroring HF `ErgoExperts.forward` + `ErgoExpertNorm` in float32."""
+  hp = jax.lax.Precision.HIGHEST
+  hidden = jnp.square(jax.nn.relu(jnp.einsum("bsd,bskdm->bskm", x, up[indices], precision=hp)))
+  y = jnp.einsum("bskm,bskmd->bskd", hidden, down[indices], precision=hp)
+  if norm_w is not None:
+    y = y * jax.lax.rsqrt(jnp.mean(jnp.square(y), axis=-1, keepdims=True) + eps) * norm_w[indices]
+  return jnp.sum(y * weights[..., None], axis=2)
+
+
+def _sharded_ungated_executor(**kwargs) -> m3_moe.MoEExecutor:
+  return m3_moe.MoEExecutor(kind="tokamax", batch="expert", experts="expert", mlp="tensor", **kwargs)
+
+
+class UngatedExpertNormTest(parameterized.TestCase):
+  """Non-gated `relu^2` experts with pre-combine per-expert FP32 RMSNorm across executors and `(EP, TP)`."""
+
+  _EPS = 1e-6
+
+  def _inputs(self, skew: bool = False):
+    x, weights, indices, _ = _make_routing_inputs(batch=8, length=4, embed=16, num_experts=8, top_k=2)
+    if skew:
+      indices = jnp.broadcast_to(jnp.array([[[0, 1]]], dtype=jnp.int32), indices.shape)
+    up, down, norm_w = _make_ungated_weights()
+    target = jax.random.normal(jax.random.key(5), x.shape, dtype=jnp.float32)
+    return x, weights, indices, up, down, norm_w, target
+
+  def _value_and_grads(self, ex, x, weights, indices, up, down, norm_w, target, *, use_norm=True):
+    """Computes scalar MSE loss and gradients for all ungated MoE inputs."""
+
+    def _loss(x_in, w_in, up_in, dn_in, nw_in):
+      y = ex.ungated(
+          x_in,
+          w_in,
+          indices,
+          up_in,
+          dn_in,
+          post_expert_norm_weight=nw_in if use_norm else None,
+          post_expert_norm_eps=self._EPS,
+      )
+      return jnp.sum((y - target) ** 2), y
+
+    return jax.jit(jax.value_and_grad(_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(x, weights, up, down, norm_w)
+
+  @parameterized.named_parameters(
+      ("dense_no_norm", "dense", False),
+      ("ragged_dot_with_norm", "ragged_dot", True),
+  )
+  def test_single_device_matches_hf_slot_reference_forward_and_grad(self, kind, use_norm):
+    x, weights, indices, up, down, norm_w, target = self._inputs()
+
+    def _ref_loss(x_in, w_in, up_in, dn_in, nw_in):
+      y = _ungated_slot_reference(x_in, w_in, indices, up_in, dn_in, nw_in if use_norm else None, self._EPS)
+      return jnp.sum((y - target) ** 2), y
+
+    (_, ref_y), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3, 4), has_aux=True))(
+        x, weights, up, down, norm_w
+    )
+    (_, got_y), got_grads = self._value_and_grads(
+        m3_moe.MoEExecutor(kind), x, weights, indices, up, down, norm_w, target, use_norm=use_norm
+    )
+    np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-5, atol=1e-5)
+    for g_got, g_ref in zip(got_grads, ref_grads):
+      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-5)
+    if not use_norm:
+      self.assertEqual(float(jnp.max(jnp.abs(got_grads[4]))), 0.0)
+
+  @parameterized.named_parameters(
+      ("ep1_tp2_with_norm", 1, 2, 0.0, True),
+      ("ep1_tp2_no_norm", 1, 2, 0.0, False),
+      ("ep2_tp2_no_norm", 2, 2, 0.0, False),
+      ("ep2_tp2_with_norm_no_overflow", 2, 2, 0.0, True),
+      ("ep2_tp2_with_norm_overflow", 2, 2, 1.25, True),
+  )
+  def test_sharded_forward_all_leaf_grad_parity_and_zero_weight_all_gather(self, ep, tp, dbf, use_norm):
+    if jax.device_count() < ep * tp:
+      self.skipTest(f"Requires >= {ep * tp} JAX devices.")
+    overflow = dbf > 0
+    x, weights, indices, up, down, norm_w, target = self._inputs(skew=overflow)
+    if overflow:
+      stats = m3_moe.compute_ep_overflow_stats(indices, num_experts=8, ep_size=ep, dropless_buffer_factor=dbf)
+      self.assertTrue(stats["overflow_triggered"])
+      self.assertEqual(stats["tokens_dropped"], 0)
+    if use_norm:
+      (_, ref_y), ref_grads = self._value_and_grads(m3_moe.DENSE, x, weights, indices, up, down, norm_w, target)
+    else:
+
+      def _ref_loss(x_in, w_in, up_in, dn_in):
+        y = _ungated_slot_reference(x_in, w_in, indices, up_in, dn_in, None, self._EPS)
+        return jnp.sum((y - target) ** 2), y
+
+      (_, ref_y), ref_grads = jax.jit(jax.value_and_grad(_ref_loss, argnums=(0, 1, 2, 3), has_aux=True))(
+          x, weights, up, down
+      )
+
+    mesh = create_mesh(ici={"fsdp": 1, "expert": ep, "tensor": tp}, devices=jax.devices()[: ep * tp])
+    ex = _sharded_ungated_executor(dropless_buffer_factor=dbf)
+    with jax.set_mesh(mesh):
+      (_, got_y), got_grads = self._value_and_grads(ex, x, weights, indices, up, down, norm_w, target, use_norm=use_norm)
+      up_d = jax.device_put(up, NamedSharding(mesh, P("expert", None, "tensor")))
+      down_d = jax.device_put(down, NamedSharding(mesh, P("expert", "tensor", None)))
+      if use_norm:
+        nw_d = jax.device_put(norm_w, NamedSharding(mesh, P("expert", None)))
+
+        def _loss(up_in, dn_in, nw_in):
+          y = ex.ungated(x, weights, indices, up_in, dn_in, post_expert_norm_weight=nw_in, post_expert_norm_eps=self._EPS)
+          return jnp.sum((y - target) ** 2)
+
+        hlo = jax.jit(jax.grad(_loss, argnums=(0, 1, 2))).lower(up_d, down_d, nw_d).compile().as_text()
+        if ep > 1:
+          # Positive control: replicating the norm weight across EP must emit an all-gather.
+          hlo_pos = (
+              jax.jit(lambda v: jax.lax.with_sharding_constraint(v, NamedSharding(mesh, P(None, None))))
+              .lower(nw_d)
+              .compile()
+              .as_text()
+          )
+          self.assertRegex(hlo_pos, _ALL_GATHER_OP_RE)
+      else:
+
+        def _loss_no_norm(up_in, dn_in):
+          y = ex.ungated(x, weights, indices, up_in, dn_in, post_expert_norm_weight=None, post_expert_norm_eps=self._EPS)
+          return jnp.sum((y - target) ** 2)
+
+        hlo = jax.jit(jax.grad(_loss_no_norm, argnums=(0, 1))).lower(up_d, down_d).compile().as_text()
+
+    np.testing.assert_allclose(np.asarray(got_y), np.asarray(ref_y), rtol=1e-4, atol=1e-4)
+    num_leaf_grads = 5 if use_norm else 4
+    for g_got, g_ref in zip(got_grads[:num_leaf_grads], ref_grads[:num_leaf_grads]):
+      np.testing.assert_allclose(np.asarray(g_got), np.asarray(g_ref), rtol=1e-4, atol=1e-4)
+    if not use_norm:
+      self.assertEqual(float(jnp.max(jnp.abs(got_grads[4]))), 0.0)
+    float_ag = [ln for ln in hlo.splitlines() if _ALL_GATHER_OP_RE.search(ln) and re.search(r"f32\[[0-9,]+\]", ln)]
+    self.assertEmpty(float_ag, msg=f"Expected zero float weight all-gather on EP={ep}, TP={tp}; got {float_ag}")
+
+  def test_negative_controls_norm_weight_and_tp_psum_order(self):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+    x, weights, indices, up, down, norm_w, _ = self._inputs()
+    ref = m3_moe.DENSE.ungated(
+        x, weights, indices, up, down, post_expert_norm_weight=norm_w, post_expert_norm_eps=self._EPS
+    )
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 2, "tensor": 2}, devices=jax.devices()[:4])
+    ex = _sharded_ungated_executor()
+
+    def _run(nw):
+      return jax.jit(
+          lambda: ex.ungated(x, weights, indices, up, down, post_expert_norm_weight=nw, post_expert_norm_eps=self._EPS)
+      )()
+
+    orig_norm = m3_moe._apply_local_post_expert_norm  # pylint: disable=protected-access
+
+    def _norm_then_psum(expert_out, group_sizes, norm_weight, *, eps, tp_axes, out_dtype):
+      normed = orig_norm(expert_out, group_sizes, norm_weight, eps=eps, tp_axes=(), out_dtype=out_dtype)
+      return jax.lax.psum(normed, tp_axes) if tp_axes else normed
+
+    with jax.set_mesh(mesh):
+      got = _run(norm_w)
+      perturbed = _run(norm_w.at[0].multiply(1.5))
+      with mock.patch.object(m3_moe, "_apply_local_post_expert_norm", _norm_then_psum):
+        psum_after_norm = _run(norm_w)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), rtol=1e-4, atol=1e-4)
+    self.assertGreater(float(jnp.max(jnp.abs(perturbed - ref))), 1e-2)
+    self.assertGreater(float(jnp.max(jnp.abs(psum_after_norm - ref))), 1e-1)
+
+  def test_tokamax_bf16_norm_overflow_grad_preserves_operand_tangent_dtypes(self):
+    if jax.device_count() < 4:
+      self.skipTest("Requires >= 4 JAX devices.")
+
+    x, weights, indices, up, down, norm_w, target = self._inputs(skew=True)
+    x_bf = x.astype(jnp.bfloat16)
+    w_bf = weights.astype(jnp.bfloat16)
+    up_bf = up.astype(jnp.bfloat16)
+    dn_bf = down.astype(jnp.bfloat16)
+
+    (_, ref_y), ref_grads = self._value_and_grads(m3_moe.DENSE, x_bf, w_bf, indices, up_bf, dn_bf, norm_w, target)
+    mesh = create_mesh(ici={"fsdp": 1, "expert": 2, "tensor": 2}, devices=jax.devices()[:4])
+    ex = _sharded_ungated_executor(dropless_buffer_factor=1.25)
+    with jax.set_mesh(mesh):
+      (_, got_y), got_grads = self._value_and_grads(ex, x_bf, w_bf, indices, up_bf, dn_bf, norm_w, target)
+    self.assertEqual(got_y.dtype, jnp.bfloat16)
+    np.testing.assert_allclose(
+        np.asarray(got_y, dtype=np.float32), np.asarray(ref_y, dtype=np.float32), rtol=2e-2, atol=2e-2
+    )
+    for g_got, g_ref in zip(got_grads, ref_grads):
+      self.assertEqual(g_got.dtype, g_ref.dtype)
+      np.testing.assert_allclose(
+          np.asarray(g_got, dtype=np.float32), np.asarray(g_ref, dtype=np.float32), rtol=2e-2, atol=2e-2
+      )
+
+    # Simulate Tokamax's TPU Mosaic VJP returning float32 drhs when out_dtype=float32.
+    @functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4))
+    def _leaky_ragged_dot_vjp(lhs, rhs, gs, out_dtype, precision):
+      del precision
+      return jax.lax.ragged_dot(lhs, rhs, gs, preferred_element_type=jnp.float32).astype(out_dtype)
+
+    def _leaky_fwd(lhs, rhs, gs, out_dtype, precision):
+      out = _leaky_ragged_dot_vjp(lhs, rhs, gs, out_dtype, precision)
+      return out, (lhs, rhs, gs)
+
+    def _leaky_bwd(out_dtype, precision, res, grad):
+      del precision
+      lhs, rhs, gs = res
+      _, vjp_fn = jax.vjp(
+          lambda l, r: jax.lax.ragged_dot(l, r, gs, preferred_element_type=jnp.float32).astype(out_dtype),
+          lhs,
+          rhs,
+      )
+      dlhs, drhs = vjp_fn(grad)
+      return dlhs, drhs.astype(out_dtype), None
+
+    _leaky_ragged_dot_vjp.defvjp(_leaky_fwd, _leaky_bwd)
+
+    def _leaky_tokamax_call(lhs_pad, rhs_pad, group_sizes, out_dtype, precision):
+      gs = jnp.asarray(getattr(group_sizes, "value", group_sizes), dtype=jnp.int32)
+      return _leaky_ragged_dot_vjp(lhs_pad, rhs_pad, gs, out_dtype, precision)
+
+    lhs_m = jnp.ones((8, 16), dtype=jnp.bfloat16)
+    rhs_m = jnp.ones((2, 16, 16), dtype=jnp.bfloat16)
+    gs_m = jnp.array([4, 4], dtype=jnp.int32)
+
+    # Negative control: un-wrapped leaky VJP fails jax.lax.cond cotangent dtype matching.
+    def _leaky_cond(pred, l_in, r_in):
+      return jax.lax.cond(
+          pred,
+          lambda op: _leaky_tokamax_call(op[0], op[1], gs_m, jnp.float32, jax.lax.Precision.DEFAULT),
+          lambda op: jnp.zeros((op[0].shape[0], op[1].shape[2]), dtype=jnp.float32),
+          (l_in, r_in),
+      )
+
+    with self.assertRaises((AssertionError, ValueError)):
+      jax.jit(jax.grad(lambda l_in, r_in: jnp.sum(_leaky_cond(jnp.bool_(True), l_in, r_in)), argnums=(0, 1)))(
+          lhs_m, rhs_m
+      )
+
+    # With cast_tangent_dtypes=True, _tokamax_ragged_dot preserves bf16 tangents under cond+remat.
+    @functools.partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
+    def _fixed_cond(pred, l_in, r_in):
+      return jax.lax.cond(
+          pred,
+          lambda op: m3_moe.grouped_matmul(
+              op[0],
+              op[1],
+              gs_m,
+              backend="tokamax",
+              is_tpu=True,
+              preferred_element_type=jnp.float32,
+              cast_tangent_dtypes=True,
+          ),
+          lambda op: jnp.zeros((op[0].shape[0], op[1].shape[2]), dtype=jnp.float32),
+          (l_in, r_in),
+      )
+
+    with mock.patch.object(m3_moe, "_tokamax_ragged_dot_call", side_effect=_leaky_tokamax_call):
+      dl, dr = jax.jit(jax.grad(lambda l_in, r_in: jnp.sum(_fixed_cond(jnp.bool_(True), l_in, r_in)), argnums=(0, 1)))(
+          lhs_m, rhs_m
+      )
+      # Default cast_tangent_dtypes=False leaves drhs in float32 (exact main behavior).
+      dl_default, dr_default = jax.jit(
+          jax.grad(
+              lambda l_in, r_in: jnp.sum(
+                  m3_moe.grouped_matmul(
+                      l_in, r_in, gs_m, backend="tokamax", is_tpu=True, preferred_element_type=jnp.float32
+                  )
+              ),
+              argnums=(0, 1),
+          )
+      )(lhs_m, rhs_m)
+      # EP=1 routed_experts_ungated with has_norm=True also keeps cast_tangent_dtypes=False.
+      mesh_ep1 = create_mesh(ici={"fsdp": 1, "expert": 1, "tensor": 2}, devices=jax.devices()[:2])
+      ex_ep1 = _sharded_ungated_executor()
+      with mock.patch.object(m3_kernels, "is_tpu_mesh", return_value=True), jax.set_mesh(mesh_ep1):
+        _, g_ep1 = self._value_and_grads(ex_ep1, x_bf, w_bf, indices, up_bf, dn_bf, norm_w, target)
+
+    self.assertEqual(dl.dtype, jnp.bfloat16)
+    self.assertEqual(dr.dtype, jnp.bfloat16)
+    self.assertEqual(dl_default.dtype, jnp.bfloat16)
+    self.assertEqual(dr_default.dtype, jnp.float32)
+    self.assertEqual(g_ep1[2].dtype, jnp.bfloat16)
+    self.assertEqual(g_ep1[3].dtype, jnp.float32)
 
 
 if __name__ == "__main__":

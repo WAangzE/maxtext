@@ -23,6 +23,8 @@ a frozen `MoEExecutor` resolved from `(config, sharding)` at construction:
     out = self.executor(x, weights, indices, wi_0, wi_1, wo)
     # or for fused (E, D, 2*M) / (E, D, 2, M) gate_up projections:
     out = self.executor.fused(x, weights, indices, gate_up_proj, down_proj)
+    # or for non-gated (E, D, M) / (E, M, D) experts:
+    out = self.executor.ungated(x, weights, indices, up_proj, down_proj, post_expert_norm_weight=norm_w)
 
 Resolving `PartitionSpec` axes from `Sharding` at construction avoids reading
 `jax.typeof(x).sharding` at trace time, which reports replicated `P(None, ...)`
@@ -54,6 +56,11 @@ SHARDED_EXECUTOR_KINDS: tuple[str, ...] = ("gmm_v2", "tokamax")
 _COMBINE_DTYPE = jnp.float32
 _TOKAMAX_M_ALIGN = 256
 _TOKAMAX_KN_ALIGN = 128
+
+
+def _relu2(z: jax.Array) -> jax.Array:
+  """Squared ReLU expert activation."""
+  return jnp.square(jax.nn.relu(z))
 
 
 def _align_up(value: int, multiple: int) -> int:
@@ -255,6 +262,81 @@ def _pallas_grouped_matmul_bwd(
 _pallas_grouped_matmul.defvjp(_pallas_grouped_matmul_fwd, _pallas_grouped_matmul_bwd)
 
 
+def _tokamax_ragged_dot_call(
+    lhs_pad: jax.Array,
+    rhs_pad: jax.Array,
+    group_sizes: Any,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+) -> jax.Array:
+  import tokamax  # pylint: disable=import-outside-toplevel
+
+  return tokamax.ragged_dot(
+      lhs=lhs_pad,
+      rhs=rhs_pad,
+      group_sizes=group_sizes,
+      preferred_element_type=out_dtype,
+      precision=precision,
+      implementation="mosaic",
+  )
+
+
+@functools.partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+def _tokamax_ragged_dot(
+    lhs_pad: jax.Array,
+    rhs_pad: jax.Array,
+    group_sizes: jax.Array,
+    m_pad: int,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+) -> jax.Array:
+  """Calls `tokamax.ragged_dot` and enforces operand tangent dtypes in backward."""
+  import tokamax  # pylint: disable=import-outside-toplevel
+
+  return _tokamax_ragged_dot_call(lhs_pad, rhs_pad, tokamax.RaggedDotGroupSizes(group_sizes, m_pad), out_dtype, precision)
+
+
+def _tokamax_ragged_dot_fwd(
+    lhs_pad: jax.Array,
+    rhs_pad: jax.Array,
+    group_sizes: jax.Array,
+    m_pad: int,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+  """Forward rule for `_tokamax_ragged_dot` preserving `(lhs_pad, rhs_pad, group_sizes)`."""
+  import tokamax  # pylint: disable=import-outside-toplevel
+
+  out = _tokamax_ragged_dot_call(lhs_pad, rhs_pad, tokamax.RaggedDotGroupSizes(group_sizes, m_pad), out_dtype, precision)
+  return out, (lhs_pad, rhs_pad, group_sizes)
+
+
+def _tokamax_ragged_dot_bwd(
+    m_pad: int,
+    out_dtype: Any,
+    precision: jax.lax.Precision,
+    residuals: tuple[jax.Array, jax.Array, jax.Array],
+    grad: jax.Array,
+) -> tuple[jax.Array, jax.Array, None]:
+  """Backward rule for `_tokamax_ragged_dot` casting operand tangents to input dtypes."""
+  # Tokamax's Mosaic VJP can return `drhs` in `preferred_element_type` (e.g., f32) instead of
+  # `rhs.dtype` (bf16), which fails `jax.lax.cond` cotangent dtype matching in overflow rounds.
+  # Pass plain `group_sizes` (not `RaggedDotGroupSizes`, whose tree_unflatten rejects `object()`
+  # sentinels under `jax.lax.cond` + `jax.checkpoint`) into `jax.vjp`.
+  del m_pad
+  lhs_pad, rhs_pad, group_sizes = residuals
+  _, vjp_fn = jax.vjp(
+      lambda l, r: _tokamax_ragged_dot_call(l, r, group_sizes, out_dtype, precision),
+      lhs_pad,
+      rhs_pad,
+  )
+  dlhs, drhs = vjp_fn(grad)
+  return dlhs.astype(lhs_pad.dtype), drhs.astype(rhs_pad.dtype), None
+
+
+_tokamax_ragged_dot.defvjp(_tokamax_ragged_dot_fwd, _tokamax_ragged_dot_bwd)
+
+
 def grouped_matmul(
     lhs: jax.Array,
     rhs: jax.Array,
@@ -264,6 +346,7 @@ def grouped_matmul(
     is_tpu: bool = False,
     preferred_element_type: Any = None,
     precision: jax.lax.Precision | None = None,
+    cast_tangent_dtypes: bool = False,
 ) -> jax.Array:
   """Grouped matmul dispatcher across `ragged_dot`, `gmm_v2`, and `tokamax`."""
   if backend not in ("ragged_dot", "gmm_v2", "tokamax"):
@@ -295,14 +378,23 @@ def grouped_matmul(
     n_pad = _align_up(n, _TOKAMAX_KN_ALIGN)
     lhs_pad = jnp.pad(lhs_safe, ((0, m_pad - m), (0, k_pad - k)))
     rhs_pad = jnp.pad(rhs, ((0, 0), (0, k_pad - k), (0, n_pad - n)))
-    out_pad = tokamax.ragged_dot(
-        lhs=lhs_pad,
-        rhs=rhs_pad,
-        group_sizes=tokamax.RaggedDotGroupSizes(group_sizes_i32, m_pad),
-        preferred_element_type=out_dtype,
-        precision=eff_prec,
-        implementation="mosaic",
-    )
+    if cast_tangent_dtypes:
+      out_pad = _tokamax_ragged_dot(
+          lhs_pad,
+          rhs_pad,
+          group_sizes_i32,
+          m_pad,
+          out_dtype,
+          eff_prec,
+      )
+    else:
+      out_pad = _tokamax_ragged_dot_call(
+          lhs_pad,
+          rhs_pad,
+          tokamax.RaggedDotGroupSizes(group_sizes_i32, m_pad),
+          out_dtype,
+          eff_prec,
+      )
     out = out_pad[:m, :n].astype(out_dtype)
     return jnp.where(valid_rows, out, jnp.zeros((), dtype=out_dtype))
 
@@ -381,6 +473,31 @@ class MoEExecutor:
         executor=self,
         activation=activation,
         swiglu_limit=swiglu_limit,
+    )
+
+  def ungated(
+      self,
+      x: jax.Array,
+      weights: jax.Array,
+      indices: jax.Array,
+      up_proj: jax.Array,
+      down_proj: jax.Array,
+      *,
+      activation: Callable[[jax.Array], jax.Array] = _relu2,
+      post_expert_norm_weight: jax.Array | None = None,
+      post_expert_norm_eps: float = 1e-12,
+  ) -> jax.Array:
+    """Executes non-gated `(E, D, M)` / `(E, M, D)` experts with optional pre-combine per-expert RMSNorm."""
+    return routed_experts_ungated(
+        x,
+        weights,
+        indices,
+        up_proj,
+        down_proj,
+        executor=self,
+        activation=activation,
+        post_expert_norm_weight=post_expert_norm_weight,
+        post_expert_norm_eps=post_expert_norm_eps,
     )
 
 
@@ -1114,6 +1231,60 @@ def _ep_ragged_exchange(
   return jnp.where(valid_row[:, None], recvd[safe_src, pos_in_src], jnp.zeros((), dtype=operand.dtype))
 
 
+def _dense_effective_routing(
+    x: jax.Array,
+    weights: jax.Array,
+    indices: jax.Array,
+    *,
+    num_experts: int,
+    capacity_factor: float,
+) -> tuple[jax.Array, jax.Array]:
+  """Returns `(weights, indices)` with capacity-dropped slots zeroed and marked `-1`."""
+  if capacity_factor <= 0.0:
+    return weights, indices
+  batch, length, _ = x.shape
+  top_k = indices.shape[-1]
+  num_tokens = batch * length
+  flat_idx = jnp.reshape(indices, (-1,)).astype(jnp.int32)
+  slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
+  safe_idx = jnp.where(slot_valid, flat_idx, 0)
+  cap = max(1, int(math.ceil((num_tokens * top_k / num_experts) * capacity_factor)))
+  slot_valid = _truncate_slots_by_capacity(safe_idx, slot_valid, num_experts=num_experts, expert_cap=cap)
+  eff_indices = jnp.reshape(jnp.where(slot_valid, safe_idx, -1), indices.shape)
+  eff_weights = jnp.reshape(jnp.where(slot_valid, jnp.reshape(weights, (-1,)), 0), weights.shape)
+  return eff_weights, eff_indices
+
+
+def _post_expert_rms_norm(y: jax.Array, scale: jax.Array, eps: float, out_dtype: Any) -> jax.Array:
+  """FP32 RMSNorm over the last axis with direct `scale` (no `+1` offset) on `y` rounded to `out_dtype`."""
+  y_f32 = y.astype(out_dtype).astype(jnp.float32)
+  normed = y_f32 * jax.lax.rsqrt(jnp.mean(jnp.square(y_f32), axis=-1, keepdims=True) + eps)
+  return (normed * scale.astype(jnp.float32)).astype(out_dtype)
+
+
+def _apply_local_post_expert_norm(
+    expert_out: jax.Array,
+    group_sizes: jax.Array,
+    norm_weight: jax.Array,
+    *,
+    eps: float,
+    tp_axes: tuple[str, ...],
+    out_dtype: Any,
+) -> jax.Array:
+  """Applies per-expert RMSNorm to expert-sorted rows, zeroing rows past `sum(group_sizes)`.
+
+  `expert_out` is a row-parallel partial sum when `tp_axes` is non-empty, so it
+  is reduced across `tp_axes` before the non-linear norm.
+  """
+  if tp_axes:
+    expert_out = jax.lax.psum(expert_out, tp_axes)
+  group_ends = jnp.cumsum(group_sizes.astype(jnp.int32))
+  row_idx = jnp.arange(expert_out.shape[0], dtype=jnp.int32)
+  row_expert = jnp.minimum(jnp.searchsorted(group_ends, row_idx, side="right"), group_sizes.shape[0] - 1)
+  normed = _post_expert_rms_norm(expert_out, norm_weight[row_expert], eps, out_dtype)
+  return jnp.where((row_idx < group_ends[-1])[:, None], normed, jnp.zeros((), dtype=out_dtype))
+
+
 def _dense_separate(
     x: jax.Array,
     weights: jax.Array,
@@ -1128,20 +1299,9 @@ def _dense_separate(
     capacity_factor: float,
 ) -> jax.Array:
   """Runs every expert on every token and combines selected expert outputs."""
-  if capacity_factor > 0.0:
-    batch, length, _ = x.shape
-    top_k = indices.shape[-1]
-    num_tokens = batch * length
-    flat_idx = jnp.reshape(indices, (-1,)).astype(jnp.int32)
-    slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
-    safe_idx = jnp.where(slot_valid, flat_idx, 0)
-    cap = max(1, int(math.ceil((num_tokens * top_k / num_experts) * capacity_factor)))
-    slot_valid = _truncate_slots_by_capacity(safe_idx, slot_valid, num_experts=num_experts, expert_cap=cap)
-    eff_indices = jnp.reshape(jnp.where(slot_valid, safe_idx, -1), indices.shape)
-    eff_weights = jnp.reshape(jnp.where(slot_valid, jnp.reshape(weights, (-1,)), 0), weights.shape)
-  else:
-    eff_indices = indices
-    eff_weights = weights
+  eff_weights, eff_indices = _dense_effective_routing(
+      x, weights, indices, num_experts=num_experts, capacity_factor=capacity_factor
+  )
   table = combine_weights(eff_weights, eff_indices, num_experts)
   prec = _matmul_precision(x.dtype)
   gate = jnp.einsum("bse,neh->bsnh", x, wi_0, precision=prec)
@@ -1165,20 +1325,9 @@ def _dense_fused(
 ) -> jax.Array:
   """Dense reference execution for 3D `(E, D, 2*M)` or 4D `(E, D, 2, M)` `gate_up_proj`."""
   if gate_up_proj.ndim == 4:
-    if capacity_factor > 0.0:
-      batch, length, _ = x.shape
-      top_k = indices.shape[-1]
-      num_tokens = batch * length
-      flat_idx = jnp.reshape(indices, (-1,)).astype(jnp.int32)
-      slot_valid = (flat_idx >= 0) & (flat_idx < num_experts)
-      safe_idx = jnp.where(slot_valid, flat_idx, 0)
-      cap = max(1, int(math.ceil((num_tokens * top_k / num_experts) * capacity_factor)))
-      slot_valid = _truncate_slots_by_capacity(safe_idx, slot_valid, num_experts=num_experts, expert_cap=cap)
-      eff_indices = jnp.reshape(jnp.where(slot_valid, safe_idx, -1), indices.shape)
-      eff_weights = jnp.reshape(jnp.where(slot_valid, jnp.reshape(weights, (-1,)), 0), weights.shape)
-    else:
-      eff_indices = indices
-      eff_weights = weights
+    eff_weights, eff_indices = _dense_effective_routing(
+        x, weights, indices, num_experts=num_experts, capacity_factor=capacity_factor
+    )
     table = combine_weights(eff_weights, eff_indices, num_experts)
     prec = _matmul_precision(x.dtype)
     gu = jnp.einsum("bse,negh->bsngh", x, gate_up_proj, precision=prec)
@@ -1202,6 +1351,35 @@ def _dense_fused(
   )
 
 
+def _dense_ungated(
+    x: jax.Array,
+    weights: jax.Array,
+    indices: jax.Array,
+    up_proj: jax.Array,
+    down_proj: jax.Array,
+    *,
+    num_experts: int,
+    activation: Callable[[jax.Array], jax.Array],
+    capacity_factor: float,
+    post_norm_weight: jax.Array | None,
+    post_norm_eps: float,
+) -> jax.Array:
+  """Dense reference execution for non-gated `(E, D, M)` / `(E, M, D)` experts."""
+  eff_weights, eff_indices = _dense_effective_routing(
+      x, weights, indices, num_experts=num_experts, capacity_factor=capacity_factor
+  )
+  table = combine_weights(eff_weights, eff_indices, num_experts).astype(_COMBINE_DTYPE)
+  prec = _matmul_precision(x.dtype)
+  hidden = activation(jnp.einsum("bse,neh->bsnh", x, up_proj, precision=prec)).astype(x.dtype)
+  if post_norm_weight is None:
+    weighted_hidden = (hidden.astype(_COMBINE_DTYPE) * table[..., None]).astype(down_proj.dtype)
+    return jnp.einsum("bsnh,nhe->bse", weighted_hidden, down_proj, precision=prec, preferred_element_type=_COMBINE_DTYPE)
+  # The per-expert norm is non-linear, so router weights apply only after it.
+  expert_out = jnp.einsum("bsnh,nhe->bsne", hidden, down_proj, precision=prec)
+  normed = _post_expert_rms_norm(expert_out, post_norm_weight, post_norm_eps, x.dtype)
+  return jnp.sum(normed.astype(_COMBINE_DTYPE) * table[..., None], axis=2)
+
+
 def _run_local_expert_mlp(
     sorted_x: jax.Array,
     projections: tuple[jax.Array, ...],
@@ -1212,8 +1390,14 @@ def _run_local_expert_mlp(
     activation: Callable[[jax.Array], jax.Array],
     swiglu_limit: float | None,
     out_dtype: Any = None,
+    gated: bool = True,
 ) -> jax.Array:
-  """Runs gate/up + activation + down grouped matmuls on sorted rows."""
+  """Runs gate/up (or non-gated up) + activation + down grouped matmuls on sorted rows."""
+  if not gated:
+    w_up, w_dn = projections
+    hidden = activation(matmul_fn(sorted_x, w_up, group_sizes)).astype(sorted_x.dtype)
+    return matmul_fn(hidden, w_dn, group_sizes, preferred_element_type=out_dtype)
+
   if fused:
     w_gu, w_dn = projections
     gate_up = matmul_fn(sorted_x, w_gu, group_sizes)
@@ -1253,6 +1437,9 @@ def _grouped_unsharded(
     executor: MoEExecutor,
     backend: str = "ragged_dot",
     is_tpu: bool = False,
+    gated: bool = True,
+    post_norm_weight: jax.Array | None = None,
+    post_norm_eps: float = 0.0,
 ) -> jax.Array:
   """Portable `ragged_dot` grouped execution without `shard_map`."""
   if fused and projections[0].ndim == 4:
@@ -1300,7 +1487,12 @@ def _grouped_unsharded(
       activation=activation,
       swiglu_limit=swiglu_limit,
       out_dtype=_COMBINE_DTYPE,
+      gated=gated,
   )
+  if post_norm_weight is not None:
+    expert_out = _apply_local_post_expert_norm(
+        expert_out, group_sizes, post_norm_weight, eps=post_norm_eps, tp_axes=(), out_dtype=x.dtype
+    )
   unsorted_out = unpermute_ragged_rows(
       expert_out, inv_perm, num_slots, use_ragged_sort=executor.use_ragged_sort, is_tpu=is_tpu
   )
@@ -1395,6 +1587,9 @@ def _sharded_grouped(
     activation: Callable[[jax.Array], jax.Array],
     swiglu_limit: float | None,
     executor: MoEExecutor,
+    gated: bool = True,
+    post_norm_weight: jax.Array | None = None,
+    post_norm_eps: float = 0.0,
 ) -> jax.Array:
   """Distributed `shard_map` execution supporting `EP >= 1`, `TP >= 1`, and `FSDP >= 1`."""
   mesh = kernels.mesh_in_scope()
@@ -1419,12 +1614,17 @@ def _sharded_grouped(
         f"num_experts ({num_experts}) must be divisible by expert parallelism size ({ep_size}) on {experts_ax!r}."
     )
 
-  if fused:
+  if not gated:
+    up_global, _ = projections
+    is_4d_fused = False
+    mlp_dim = up_global.shape[2]
+    proj_specs: tuple[P, ...] = (P(experts_ax, None, mlp_ax), P(experts_ax, mlp_ax, None))
+  elif fused:
     w_gu_global, w_dn_global = projections
     is_4d_fused = w_gu_global.ndim == 4
     if is_4d_fused:
       mlp_dim = w_gu_global.shape[3]
-      proj_specs: tuple[P, ...] = (P(experts_ax, None, None, mlp_ax), P(experts_ax, mlp_ax, None))
+      proj_specs = (P(experts_ax, None, None, mlp_ax), P(experts_ax, mlp_ax, None))
     else:
       if tp_size > 1:
         raise ValueError(
@@ -1448,6 +1648,12 @@ def _sharded_grouped(
   if mlp_dim % tp_size != 0:
     raise ValueError(f"Expert MLP dim ({mlp_dim}) must be divisible by tensor parallelism size ({tp_size}).")
 
+  has_norm = post_norm_weight is not None
+  if has_norm:
+    # Per-expert norm weights stay on each expert's home EP rank.
+    projections = (*projections, post_norm_weight)
+    proj_specs = (*proj_specs, P(experts_ax, None))
+
   raw_length_ax = kernels.resolve_mesh_axes(mesh, executor.length)
   claimed_axes = set(kernels.mesh_axis_names(batch_ax)) | set(ep_axes) | set(tp_axes)
   cand_length_axes = [
@@ -1459,7 +1665,18 @@ def _sharded_grouped(
   length_shards = kernels.mesh_axis_size(mesh, cand_length_ax)
   length_ax = cand_length_ax if (length_shards > 1 and x.shape[1] > 1 and x.shape[1] % length_shards == 0) else None
   tokens_spec = P(batch_ax, length_ax, None)
-  matmul_fn = functools.partial(grouped_matmul, backend=executor.kind, is_tpu=is_tpu)
+  eff_dbf = resolve_dropless_buffer_factor(
+      executor.dropless_buffer_factor,
+      ep_size,
+      capacity_factor=executor.capacity_factor,
+      ragged_buffer_factor=executor.ragged_buffer_factor,
+  )
+  matmul_fn = functools.partial(
+      grouped_matmul,
+      backend=executor.kind,
+      is_tpu=is_tpu,
+      cast_tangent_dtypes=bool(has_norm and ep_size > 1 and eff_dbf > 0.0),
+  )
   e_loc = num_experts // ep_size
   m_tp = mlp_dim // tp_size
 
@@ -1470,6 +1687,30 @@ def _sharded_grouped(
     if is_4d_fused:
       return (jnp.reshape(w_gu, (e_loc, w_gu.shape[1], 2 * m_tp)), w_dn)
     return (w_gu, w_dn)
+
+  def _local_expert_forward(
+      sorted_rows: jax.Array,
+      projs: tuple[jax.Array, ...],
+      group_sizes: jax.Array,
+      out_dtype: Any,
+  ) -> jax.Array:
+    mlp_projs = projs[:-1] if has_norm else projs
+    expert_out = _run_local_expert_mlp(
+        sorted_rows,
+        mlp_projs,
+        group_sizes,
+        fused=fused,
+        matmul_fn=matmul_fn,
+        activation=activation,
+        swiglu_limit=swiglu_limit,
+        out_dtype=_COMBINE_DTYPE if has_norm else out_dtype,
+        gated=gated,
+    )
+    if not has_norm:
+      return expert_out
+    return _apply_local_post_expert_norm(
+        expert_out, group_sizes, projs[-1], eps=post_norm_eps, tp_axes=tp_axes, out_dtype=sorted_rows.dtype
+    )
 
   def per_device(x_sh: jax.Array, weights_sh: jax.Array, indices_sh: jax.Array, *proj_sh: jax.Array) -> jax.Array:
     proj_tuple: tuple[jax.Array, ...] = tuple(proj_sh)
@@ -1526,16 +1767,7 @@ def _sharded_grouped(
         sorted_x = _permute_rows(slot_rows, perm)
         sorted_x = jnp.where((jnp.arange(num_slots, dtype=jnp.int32) < valid_count)[:, None], sorted_x, 0)
 
-      expert_out = _run_local_expert_mlp(
-          sorted_x,
-          local_projs,
-          group_sizes,
-          fused=fused,
-          matmul_fn=matmul_fn,
-          activation=activation,
-          swiglu_limit=swiglu_limit,
-          out_dtype=_COMBINE_DTYPE,
-      )
+      expert_out = _local_expert_forward(sorted_x, local_projs, group_sizes, _COMBINE_DTYPE)
 
       if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(num_slots, d_dim, expert_out.dtype):
         from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
@@ -1548,7 +1780,7 @@ def _sharded_grouped(
       safe_out = jnp.where(slot_valid[:, None], unsorted_out.astype(_COMBINE_DTYPE), 0.0)
       weighted = safe_out * eff_w[:, None]
       combined = jnp.sum(jnp.reshape(weighted, (num_tokens, top_k, d_dim)), axis=1)
-      if tp_axes:
+      if tp_axes and not has_norm:
         combined = jax.lax.psum(combined, tp_axes)
       return jnp.reshape(combined, (b_loc, seq_len, d_dim))
 
@@ -1623,15 +1855,7 @@ def _sharded_grouped(
         sorted_recv_x = _permute_rows(recv_x, local_perm)
         sorted_recv_x = jnp.where((row_idx < recv_valid_end)[:, None], sorted_recv_x, 0)
 
-      expert_out = _run_local_expert_mlp(
-          sorted_recv_x,
-          projs_in,
-          local_group_sizes,
-          fused=fused,
-          matmul_fn=matmul_fn,
-          activation=activation,
-          swiglu_limit=swiglu_limit,
-      )
+      expert_out = _local_expert_forward(sorted_recv_x, projs_in, local_group_sizes, None)
 
       if executor.use_ragged_sort and is_tpu and _can_use_sparsecore_ragged_sort(buf_len, d_dim, expert_out.dtype):
         from maxtext.kernels.ragged import ragged_sort  # pylint: disable=import-outside-toplevel
@@ -1648,12 +1872,6 @@ def _sharded_grouped(
       safe_slots = jnp.where(round_valid[:, None], unsorted_slots.astype(_COMBINE_DTYPE), 0.0)
       return safe_slots, leftover_valid, any_overflow
 
-    eff_dbf = resolve_dropless_buffer_factor(
-        executor.dropless_buffer_factor,
-        ep_size,
-        capacity_factor=executor.capacity_factor,
-        ragged_buffer_factor=executor.ragged_buffer_factor,
-    )
     # Align fractional buffer bounds to 32-bit packing so bfloat16 SparseCore ragged_sort stays valid.
     row_align = max(1, 32 // jax.dtypes.itemsize_bits(x_sh.dtype))
     recv_buf_len = ep_size * num_slots
@@ -1752,7 +1970,7 @@ def _sharded_grouped(
     eff_w = jnp.where(slot_valid, flat_w.astype(_COMBINE_DTYPE), 0.0)
     weighted = safe_slots * eff_w[:, None]
     combined = jnp.sum(jnp.reshape(weighted, (num_tokens, top_k, d_dim)), axis=1)
-    if tp_axes:
+    if tp_axes and not has_norm:
       combined = jax.lax.psum(combined, tp_axes)
     return jnp.reshape(combined, (b_loc, seq_len, d_dim))
 
@@ -2029,6 +2247,103 @@ def routed_experts_fused(
           activation=activation,
           swiglu_limit=swiglu_limit,
           executor=executor,
+      )
+    case other:
+      raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
+  return checkpoint_name(out.astype(x.dtype), "moe_routed_output")
+
+
+def routed_experts_ungated(
+    x: jax.Array,
+    weights: jax.Array,
+    indices: jax.Array,
+    up_proj: jax.Array,
+    down_proj: jax.Array,
+    *,
+    executor: MoEExecutor = DENSE,
+    activation: Callable[[jax.Array], jax.Array] = _relu2,
+    post_expert_norm_weight: jax.Array | None = None,
+    post_expert_norm_eps: float = 1e-12,
+) -> jax.Array:
+  """Executes selected non-gated experts `down(activation(x @ up))`.
+
+  Args:
+    x: `(B, S, D)` tokens.
+    weights: `(B, S, K)` router weights.
+    indices: `(B, S, K)` selected expert ids.
+    up_proj: `(E, D, M)` up-projection weights.
+    down_proj: `(E, M, D)` down-projection weights.
+    executor: Routed-expert execution descriptor.
+    activation: Elementwise expert activation (default `relu(z) ** 2`).
+    post_expert_norm_weight: Optional `(E, D)` per-expert RMSNorm scale applied to
+      each expert output before router weighting and the top-k combine.
+    post_expert_norm_eps: RMSNorm epsilon.
+
+  Returns:
+    `(B, S, D)` combined expert outputs in `x.dtype`.
+  """
+  up_shape = tuple(up_proj.shape)
+  dn_shape = tuple(down_proj.shape)
+  if len(up_shape) != 3 or len(dn_shape) != 3:
+    raise ValueError(f"Expected 3D up_proj and down_proj; got up_proj={up_shape}, down_proj={dn_shape}.")
+  num_experts, embed, mlp_dim = up_shape
+  _validate_routed_inputs(x, weights, indices, num_experts)
+  if embed != x.shape[2] or dn_shape != (num_experts, mlp_dim, embed):
+    raise ValueError(
+        f"Incompatible non-gated expert weight shapes for x={x.shape}: up_proj={up_shape}, down_proj={dn_shape}."
+    )
+  if post_expert_norm_weight is not None:
+    if post_expert_norm_weight.shape != (num_experts, embed):
+      raise ValueError(
+          f"post_expert_norm_weight must have shape {(num_experts, embed)}; got {post_expert_norm_weight.shape}."
+      )
+    if not math.isfinite(post_expert_norm_eps) or post_expert_norm_eps <= 0.0:
+      raise ValueError(f"post_expert_norm_eps must be > 0; got {post_expert_norm_eps}.")
+
+  projections = (up_proj.astype(x.dtype), down_proj.astype(x.dtype))
+  match executor.kind:
+    case "dense":
+      out = _dense_ungated(
+          x,
+          weights,
+          indices,
+          projections[0],
+          projections[1],
+          num_experts=num_experts,
+          activation=activation,
+          capacity_factor=executor.capacity_factor,
+          post_norm_weight=post_expert_norm_weight,
+          post_norm_eps=post_expert_norm_eps,
+      )
+    case "ragged_dot":
+      out = _grouped_unsharded(
+          x,
+          weights,
+          indices,
+          projections,
+          fused=False,
+          num_experts=num_experts,
+          activation=activation,
+          swiglu_limit=None,
+          executor=executor,
+          gated=False,
+          post_norm_weight=post_expert_norm_weight,
+          post_norm_eps=post_expert_norm_eps,
+      )
+    case "gmm_v2" | "tokamax":
+      out = _sharded_grouped(
+          x,
+          weights,
+          indices,
+          projections,
+          fused=False,
+          num_experts=num_experts,
+          activation=activation,
+          swiglu_limit=None,
+          executor=executor,
+          gated=False,
+          post_norm_weight=post_expert_norm_weight,
+          post_norm_eps=post_expert_norm_eps,
       )
     case other:
       raise ValueError(f"Unknown MoE executor kind {other!r}; expected 'dense', 'ragged_dot', 'gmm_v2', or 'tokamax'.")
